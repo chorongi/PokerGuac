@@ -1,0 +1,927 @@
+"""Phase 4 integration, offline container-readiness, security, and 50-hand POMDP anti-leak tests."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import re
+import time
+from typing import Any
+
+from fastapi.testclient import TestClient
+import pytest
+
+from pokerguac.agents.network import NeuralPolicyAgent
+from pokerguac.agents.registry import DEFAULT_CHECKPOINT_NAME
+from pokerguac.app import (
+    AppConfig,
+    create_app,
+    list_available_bots,
+)
+from pokerguac.app.server import STATIC_DIR
+from pokerguac.core.cards import card_from_str, card_to_pretty
+from pokerguac.core.state import PokerAction
+
+_FORBIDDEN_EXTERNAL_RE = re.compile(
+    r"(?:https?://|localhost|127\.0\.0\.1)",
+    re.IGNORECASE,
+)
+
+
+def _collect_all_card_codes(obj: Any) -> set[str]:
+    """Recursively collect every serialized card ``code`` field in a JSON payload."""
+    found: set[str] = set()
+    if isinstance(obj, dict):
+        if "code" in obj and "asset" in obj and isinstance(obj["code"], str):
+            found.add(obj["code"])
+        for val in obj.values():
+            found.update(_collect_all_card_codes(val))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.update(_collect_all_card_codes(item))
+    return found
+
+
+def _assert_no_pomdp_leak(
+    raw_text: str,
+    client_state: dict[str, Any],
+    ground_truth: dict[str, Any],
+    *,
+    hero_seat: int = 0,
+) -> None:
+    """Verify exact hero/board fidelity and zero leakage of opponent/undealt cards."""
+    assert "undealt_deck" not in client_state
+    assert "seed" not in client_state
+    assert '"undealt_deck"' not in raw_text
+
+    assert client_state["board"] == ground_truth["board"]
+
+    gt_hero_cards = ground_truth["seats"][hero_seat]["hole_cards"]
+    assert client_state["seats"][hero_seat]["hole_cards"] == gt_hero_cards
+
+    is_showdown = (
+        not ground_truth["hand_in_progress"]
+        and ground_truth["street"]["name"] == "SHOWDOWN"
+    )
+
+    secret_codes: set[str] = set(ground_truth["undealt_deck"])
+    secret_pretty: set[str] = {
+        card_to_pretty(card_from_str(c)) for c in ground_truth["undealt_deck"]
+    }
+
+    for gt_seat in ground_truth["seats"]:
+        idx = gt_seat["seat_idx"]
+        if idx == hero_seat:
+            continue
+        client_seat = client_state["seats"][idx]
+        revealed_at_showdown = (
+            is_showdown and gt_seat["in_hand"] and not gt_seat["folded"]
+        )
+        if revealed_at_showdown:
+            assert client_seat["hole_cards"] == gt_seat["hole_cards"]
+            assert client_seat["cards_hidden"] is False
+            assert client_seat["hand_category"] is not None
+        else:
+            assert client_seat["hole_cards"] is None
+            assert client_seat["hand_category"] is None
+            if gt_seat["hole_cards"] is not None:
+                for card_obj in gt_seat["hole_cards"]:
+                    secret_codes.add(card_obj["code"])
+                    secret_pretty.add(card_obj["pretty"])
+
+    # Remove any cards legitimately visible to the client (hero + board + showdown winners)
+    visible_codes = _collect_all_card_codes(client_state)
+    assert visible_codes.isdisjoint(secret_codes)
+
+    for code in secret_codes:
+        assert f'"{code}"' not in raw_text
+        assert f"/{code}.png" not in raw_text
+    for pretty in secret_pretty:
+        assert pretty not in raw_text
+
+
+def test_static_assets_and_offline_container_readiness_gate(tmp_path: Path) -> None:
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="offline-gate-admin")
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    # 1. Core HTML, CSS, JS, bundled fonts, and card deck PNGs all serve 200 OK
+    font_files = sorted((STATIC_DIR / "fonts").glob("*.ttf"))
+    assert len(font_files) >= 1, "Expected bundled .ttf fonts under pokerguac/app/static/fonts/"
+
+    required_paths = [
+        "/",
+        "/static/styles.css",
+        "/static/app.js",
+        *[f"/static/fonts/{f.name}" for f in font_files],
+        "/assets/poker_deck/as.png",
+        "/assets/poker_deck/back.png",
+    ]
+    for path in required_paths:
+        resp = client.get(path)
+        assert resp.status_code == 200, f"Expected 200 OK for {path}, got {resp.status_code}"
+        assert len(resp.content) > 0, f"Expected non-empty body for {path}"
+
+    index_html = client.get("/").text
+    assert 'data-testid="app-shell"' in index_html
+    assert 'data-testid="bet-slider"' in index_html
+    assert 'data-testid="bet-input"' in index_html
+    assert 'data-testid="bot-policy-hud"' in index_html
+
+    # 2. Scan all static files for external CDN links or hardcoded localhost/127.0.0.1 URLs
+    text_suffixes = {".html", ".css", ".js", ".svg", ".json", ".txt"}
+    scanned_files = 0
+    for file_path in sorted(STATIC_DIR.rglob("*")):
+        if not file_path.is_file():
+            continue
+        if file_path.suffix.lower() in text_suffixes:
+            scanned_files += 1
+            text = file_path.read_text(encoding="utf-8")
+            match = _FORBIDDEN_EXTERNAL_RE.search(text)
+            assert match is None, (
+                f"Forbidden external/localhost reference {match.group(0)!r} found in {file_path}"
+            )
+
+    assert scanned_files >= 3
+
+
+def test_pomdp_anti_leak_50_hand_fuzz_across_2p_6p_9p_http_and_ws(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="fuzz-admin-token")
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    table_plan: tuple[tuple[int, int], ...] = (
+        (2, 17),
+        (6, 17),
+        (9, 16),
+    )
+    total_hands = sum(cnt for _, cnt in table_plan)
+    assert total_hands == 50
+
+    saw_fold_end = False
+    saw_showdown = False
+    saw_postflop = False
+    checked_hands = 0
+
+    for num_players, num_hands in table_plan:
+        create_resp = client.post(
+            "/api/sessions",
+            json={
+                "mode": "play",
+                "num_players": num_players,
+                "max_seats": 9,
+                "human_seat": 0,
+                "bot_types": ["calling_station", "tag", "lag", "calling_station"],
+                "starting_stack": 10_000,
+                "sb": 50,
+                "bb": 100,
+                "seed": 1000 + num_players,
+            },
+        )
+        assert create_resp.status_code == 200
+        created = create_resp.json()
+        sid = created["session_id"]
+        seat_token = created["seat_token"]
+
+        with client.websocket_connect(f"/ws/sessions/{sid}?token={seat_token}") as ws:
+            init_ws_text = ws.receive_text()
+            init_ws_state = json.loads(init_ws_text)
+            assert init_ws_state["session_id"] == sid
+
+            for hand_idx in range(num_hands):
+                if hand_idx > 0:
+                    nh_resp = client.post(
+                        f"/api/sessions/{sid}/next_hand",
+                        headers={"X-Seat-Token": seat_token},
+                    )
+                    assert nh_resp.status_code == 200
+
+                steps = 0
+                while True:
+                    state_resp = client.get(
+                        f"/api/sessions/{sid}/state",
+                        headers={"X-Seat-Token": seat_token},
+                    )
+                    assert state_resp.status_code == 200
+                    http_raw = state_resp.text
+                    http_state = state_resp.json()
+
+                    ws.send_json({"type": "sync"})
+                    ws_raw = ws.receive_text()
+                    ws_state = json.loads(ws_raw)
+                    # Drain any trailing broadcast until synced to current state_version
+                    while ws_state["state_version"] < http_state["state_version"]:
+                        ws_raw = ws.receive_text()
+                        ws_state = json.loads(ws_raw)
+
+                    gt_resp = client.get(
+                        f"/api/admin/sessions/{sid}/ground_truth",
+                        headers={"X-Admin-Token": "fuzz-admin-token"},
+                    )
+                    assert gt_resp.status_code == 200
+                    gt = gt_resp.json()
+
+                    _assert_no_pomdp_leak(http_raw, http_state, gt, hero_seat=0)
+                    _assert_no_pomdp_leak(ws_raw, ws_state, gt, hero_seat=0)
+
+                    if http_state["street"]["name"] in ("FLOP", "TURN", "RIVER"):
+                        saw_postflop = True
+
+                    if not http_state["hand_in_progress"]:
+                        if http_state["street"]["name"] == "SHOWDOWN":
+                            saw_showdown = True
+                        else:
+                            saw_fold_end = True
+                        break
+
+                    legal = http_state["legal_actions"]
+                    assert legal is not None
+
+                    # Alternate strategies across hands to hit folds, check/calls, raises, and shoves
+                    strategy = hand_idx % 4
+                    if strategy == 0 and legal["can_fold"]:
+                        payload: dict[str, Any] = {"discrete_action": int(PokerAction.FOLD)}
+                    elif strategy == 1 and legal["can_raise_open"] and steps == 0:
+                        target = min(legal["max_raise_to"], legal["min_raise_to"] + 100)
+                        payload = {"kind": "raise_to", "raise_to": target}
+                    elif strategy == 2 and legal["action_mask"][int(PokerAction.ALL_IN)]:
+                        payload = {"discrete_action": int(PokerAction.ALL_IN)}
+                    else:
+                        payload = {"discrete_action": int(PokerAction.CHECK_CALL)}
+
+                    act_resp = client.post(
+                        f"/api/sessions/{sid}/action",
+                        headers={"X-Seat-Token": seat_token},
+                        json=payload,
+                    )
+                    assert act_resp.status_code == 200
+                    steps += 1
+                    assert steps < 40
+
+                checked_hands += 1
+
+    assert checked_hands == 50
+    assert saw_fold_end, "Fuzz test should exercise fold-ended non-showdown hands"
+    assert saw_showdown, "Fuzz test should exercise Showdown card reveals"
+    assert saw_postflop, "Fuzz test should exercise postflop streets"
+
+
+def test_capability_token_separation_gate(tmp_path: Path) -> None:
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="admin-cap-secret")
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    created = client.post(
+        "/api/sessions",
+        json={"mode": "play", "num_players": 2, "human_seat": 0, "seed": 21},
+    ).json()
+    sid = created["session_id"]
+    seat_token = created["seat_token"]
+
+    # Admin endpoints without X-Admin-Token -> 403
+    assert client.get(f"/api/admin/sessions/{sid}/ground_truth").status_code == 403
+    assert client.post(f"/api/admin/sessions/{sid}/reset", json={"seed": 1}).status_code == 403
+
+    # Admin endpoints with seat_token masquerading as X-Admin-Token -> 403
+    assert (
+        client.get(
+            f"/api/admin/sessions/{sid}/ground_truth",
+            headers={"X-Admin-Token": seat_token},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/api/admin/sessions/{sid}/reset",
+            headers={"X-Admin-Token": seat_token},
+            json={"seed": 1},
+        ).status_code
+        == 403
+    )
+
+    # Seat endpoints with missing or invalid seat_token -> 401/403
+    for invalid_headers in ({}, {"X-Seat-Token": "invalid-seat-token"}, {"X-Seat-Token": "admin-cap-secret"}):
+        assert client.get(f"/api/sessions/{sid}/state", headers=invalid_headers).status_code in (401, 403)
+        assert (
+            client.post(
+                f"/api/sessions/{sid}/action",
+                headers=invalid_headers,
+                json={"discrete_action": int(PokerAction.CHECK_CALL)},
+            ).status_code
+            in (401, 403)
+        )
+        assert (
+            client.post(
+                f"/api/sessions/{sid}/next_hand",
+                headers=invalid_headers,
+            ).status_code
+            in (401, 403)
+        )
+        assert (
+            client.post(
+                f"/api/sessions/{sid}/ui_event",
+                headers=invalid_headers,
+                json={"event_type": "disabled_control_click"},
+            ).status_code
+            in (401, 403)
+        )
+
+    # Admin endpoints succeed exclusively with the valid admin_token
+    assert (
+        client.get(
+            f"/api/admin/sessions/{sid}/ground_truth",
+            headers={"X-Admin-Token": "admin-cap-secret"},
+        ).status_code
+        == 200
+    )
+
+
+def test_play_mode_multi_hand_discrete_and_raw_actions(tmp_path: Path) -> None:
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="play-admin")
+    bots = {b["id"]: b for b in list_available_bots(cfg)}
+    bot_lineup = (
+        ["universal_ppo", "tag", "lag", "calling_station"]
+        if bots["universal_ppo"]["available"]
+        else ["tag", "lag", "calling_station", "random"]
+    )
+
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    create_resp = client.post(
+        "/api/sessions",
+        json={
+            "mode": "play",
+            "num_players": 6,
+            "max_seats": 9,
+            "human_seat": 0,
+            "bot_types": bot_lineup,
+            "starting_stack": 10_000,
+            "sb": 50,
+            "bb": 100,
+            "seed": 314,
+        },
+    )
+    assert create_resp.status_code == 200
+    created = create_resp.json()
+    sid = created["session_id"]
+    tok = created["seat_token"]
+    state = created["state"]
+    assert state["hand_number"] == 1
+    assert state["mode"] == "play"
+
+    # Hand 1: submit an invalid out-of-bounds RawAction raise_to (400), then valid raise_to + finish
+    used_raw_raise = False
+    tested_invalid_raw = False
+    while state["hand_in_progress"]:
+        legal = state["legal_actions"]
+        assert legal is not None
+        if not tested_invalid_raw and legal["can_raise_open"]:
+            bad_resp = client.post(
+                f"/api/sessions/{sid}/action",
+                headers={"X-Seat-Token": tok},
+                json={"kind": "raise_to", "raise_to": legal["max_raise_to"] + 500},
+            )
+            assert bad_resp.status_code == 400
+            tested_invalid_raw = True
+        if not used_raw_raise and legal["can_raise_open"]:
+            target = min(legal["max_raise_to"], legal["min_raise_to"] + 50)
+            resp = client.post(
+                f"/api/sessions/{sid}/action",
+                headers={"X-Seat-Token": tok},
+                json={"kind": "raise_to", "raise_to": target},
+            )
+            used_raw_raise = True
+        else:
+            resp = client.post(
+                f"/api/sessions/{sid}/action",
+                headers={"X-Seat-Token": tok},
+                json={"discrete_action": int(PokerAction.CHECK_CALL)},
+            )
+        assert resp.status_code == 200
+        state = resp.json()["state"]
+
+    assert used_raw_raise, "Expected human seat to exercise RawAction raise_to in Hand 1"
+    assert state["hand_over"] is True
+    assert sum(s["stack"] for s in state["seats"] if s["occupied"]) == 60_000
+
+    # Hand 2 via next_hand + raw_action nested payload + discrete bet/check_call
+    nh_resp = client.post(f"/api/sessions/{sid}/next_hand", headers={"X-Seat-Token": tok})
+    assert nh_resp.status_code == 200
+    state = nh_resp.json()["state"]
+    assert state["hand_number"] == 2
+
+    used_nested_raw = False
+    while state["hand_in_progress"]:
+        legal = state["legal_actions"]
+        assert legal is not None
+        if not used_nested_raw and legal["can_raise_open"]:
+            target = min(legal["max_raise_to"], legal["min_raise_to"] + 150)
+            resp = client.post(
+                f"/api/sessions/{sid}/action",
+                headers={"X-Seat-Token": tok},
+                json={"raw_action": {"kind": "raise_to", "raise_to": target}},
+            )
+            used_nested_raw = True
+        elif legal["action_mask"][int(PokerAction.BET_75_POT)]:
+            resp = client.post(
+                f"/api/sessions/{sid}/action",
+                headers={"X-Seat-Token": tok},
+                json={"discrete_action": int(PokerAction.BET_75_POT)},
+            )
+        else:
+            resp = client.post(
+                f"/api/sessions/{sid}/action",
+                headers={"X-Seat-Token": tok},
+                json={"discrete_action": int(PokerAction.CHECK_CALL)},
+            )
+        assert resp.status_code == 200
+        state = resp.json()["state"]
+
+    assert state["hand_over"] is True
+    assert sum(s["stack"] for s in state["seats"] if s["occupied"]) == 60_000
+
+
+def test_spectator_mode_hud_and_reveal_toggle(tmp_path: Path) -> None:
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="spec-admin")
+    bots = {b["id"]: b for b in list_available_bots(cfg)}
+    has_ppo = bots["universal_ppo"]["available"]
+    lineup = ["universal_ppo", "tag"] if has_ppo else ["tag", "lag"]
+
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    resp = client.post(
+        "/api/sessions",
+        json={
+            "mode": "spectator",
+            "num_players": 2,
+            "bot_types": lineup,
+            "reveal_all_cards": False,
+            "seed": 88,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    sid = data["session_id"]
+    tok = data["seat_token"]
+    assert data["spectator_token"] == tok
+
+    init_state = data["state"]
+    assert init_state["reveal_all_cards"] is False
+    assert init_state["seats"][0]["hole_cards"] is None
+    assert init_state["seats"][1]["hole_cards"] is None
+
+    # Toggle reveal_all_cards ON -> both seats become visible
+    rev_on = client.post(
+        f"/api/sessions/{sid}/spectator_config",
+        headers={"X-Seat-Token": tok},
+        json={"reveal_all_cards": True},
+    )
+    assert rev_on.status_code == 200
+    rev_state = rev_on.json()["state"]
+    assert rev_state["reveal_all_cards"] is True
+    assert len(rev_state["seats"][0]["hole_cards"]) == 2
+    assert len(rev_state["seats"][1]["hole_cards"]) == 2
+
+    # Toggle reveal_all_cards OFF -> cards re-masked while hand in progress
+    rev_off = client.post(
+        f"/api/sessions/{sid}/spectator_config",
+        headers={"X-Seat-Token": tok},
+        json={"reveal_all_cards": False},
+    )
+    assert rev_off.status_code == 200
+    assert rev_off.json()["state"]["seats"][0]["hole_cards"] is None
+    assert rev_off.json()["state"]["seats"][1]["hole_cards"] is None
+
+    # Step through the entire hand checking live HUD action_probs & neural value_estimate
+    saw_neural_value = False
+    cur_state = rev_off.json()["state"]
+    steps = 0
+    while cur_state["hand_in_progress"]:
+        step_resp = client.post(
+            f"/api/sessions/{sid}/step",
+            headers={"X-Seat-Token": tok},
+        )
+        assert step_resp.status_code == 200
+        step_body = step_resp.json()
+        assert step_body["stepped"] is True
+        hud = step_body["hud"]
+        assert hud is not None
+        assert len(hud["action_probs"]) == 6
+        assert pytest.approx(sum(hud["action_probs"]), abs=1e-4) == 1.0
+        if has_ppo and hud["bot_type"] == "universal_ppo":
+            assert isinstance(hud["value_estimate"], float)
+            saw_neural_value = True
+        cur_state = step_body["state"]
+        steps += 1
+        assert steps < 40
+
+    if has_ppo:
+        assert saw_neural_value, "Expected at least one Universal PPO turn with float value_estimate"
+
+
+def test_benchmark_deterministic_reset_shot_clock_and_jsonl_telemetry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    log_dir = tmp_path / "bench_logs"
+    monkeypatch.setenv("POKERGUAC_LOG_DIR", str(log_dir))
+    monkeypatch.setenv("POKERGUAC_ADMIN_TOKEN", "bench-admin-secret")
+
+    app = create_app()
+    client = TestClient(app)
+
+    create_resp = client.post(
+        "/api/sessions",
+        json={
+            "mode": "benchmark",
+            "num_players": 2,
+            "human_seat": 0,
+            "bot_types": ["calling_station"],
+            "shot_clock_sec": 1,
+            "deck_style": "2color",
+            "hotkeys_enabled": True,
+            "seed": 777,
+        },
+    )
+    assert create_resp.status_code == 200
+    created = create_resp.json()
+    sid = created["session_id"]
+    tok = created["seat_token"]
+    assert created["state"]["benchmark_settings"]["viewport"] == "1280x800"
+
+    # 1. Deterministic admin reset(seed=12345) produces identical deals
+    reset1 = client.post(
+        f"/api/admin/sessions/{sid}/reset",
+        headers={"X-Admin-Token": "bench-admin-secret"},
+        json={"seed": 12345, "reset_stacks": 10_000, "button_seat": 0, "reset_telemetry_counters": True},
+    )
+    assert reset1.status_code == 200
+    gt1 = reset1.json()
+
+    reset2 = client.post(
+        f"/api/admin/sessions/{sid}/reset",
+        headers={"X-Admin-Token": "bench-admin-secret"},
+        json={"seed": 12345, "reset_stacks": 10_000, "button_seat": 0, "reset_telemetry_counters": True},
+    )
+    assert reset2.status_code == 200
+    gt2 = reset2.json()
+
+    assert gt1["seats"][0]["hole_cards"] == gt2["seats"][0]["hole_cards"]
+    assert gt1["seats"][1]["hole_cards"] == gt2["seats"][1]["hole_cards"]
+    assert gt1["undealt_deck"] == gt2["undealt_deck"]
+
+    # 2. UI events update grounding-gap counters
+    for evt_payload in (
+        {"event_type": "disabled_control_click", "details": {"control": "btn-bet-33"}},
+        {"event_type": "invalid_bet_input", "details": {"raw_value": "999999"}},
+        {"event_type": "confirm_allin_cancelled", "details": {"payload": {"discrete_action": 5}}},
+        {"event_type": "deck_style", "deck_style": "4color"},
+        {"event_type": "hotkeys_enabled", "hotkeys_enabled": False},
+    ):
+        ui_resp = client.post(
+            f"/api/sessions/{sid}/ui_event",
+            headers={"X-Seat-Token": tok},
+            json=evt_payload,
+        )
+        assert ui_resp.status_code == 200
+
+    # 3. Shot-clock expiry auto-folds when cost_to_call > 0 (Seat 0 is SB/BTN on hand with button_seat=0)
+    time.sleep(1.15)
+    poll1 = client.get(f"/api/sessions/{sid}/state", headers={"X-Seat-Token": tok})
+    assert poll1.status_code == 200
+    s1 = poll1.json()
+    assert s1["last_timeout_applied"] is True
+    assert s1["hand_in_progress"] is False
+    assert any(
+        e["source"] == "shot_clock_timeout" and e["kind"] == "fold"
+        for e in s1["action_history"]
+    )
+
+    # 4. Next hand: button rotates to Seat 1 (CallingStation calls -> Seat 0 BB faces cost_to_call == 0)
+    # Shot-clock expiry auto-checks to FLOP!
+    nh = client.post(f"/api/sessions/{sid}/next_hand", headers={"X-Seat-Token": tok})
+    assert nh.status_code == 200
+    assert nh.json()["state"]["legal_actions"]["cost_to_call"] == 0
+
+    time.sleep(1.15)
+    poll2 = client.get(f"/api/sessions/{sid}/state", headers={"X-Seat-Token": tok})
+    assert poll2.status_code == 200
+    s2 = poll2.json()
+    assert s2["last_timeout_applied"] is True
+    assert s2["street"]["name"] == "FLOP"
+    assert any(
+        e["source"] == "shot_clock_timeout" and e["kind"] == "check"
+        for e in s2["action_history"]
+    )
+
+    # 5. Verify ground_truth telemetry counters and JSONL file written in tmp_path
+    gt_final = client.get(
+        f"/api/admin/sessions/{sid}/ground_truth",
+        headers={"X-Admin-Token": "bench-admin-secret"},
+    ).json()
+    counters = gt_final["telemetry_counters"]
+    assert counters["disabled_control_click"] == 1
+    assert counters["invalid_bet_input"] == 1
+    assert counters["confirm_allin_cancelled"] == 1
+    assert counters["shot_clock_timeout"] == 2
+    assert counters["total_grounding_errors"] == 5
+    assert counters["deck_style"] == "4color"
+    assert counters["hotkeys_enabled"] is False
+
+    jsonl_path = log_dir / "telemetry.jsonl"
+    assert jsonl_path.is_file()
+    lines = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    session_lines = [rec for rec in lines if rec["session_id"] == sid]
+    events = {rec["event"] for rec in session_lines}
+    assert {"hand_started", "turn_action", "hand_finished", "ui_event"}.issubset(events)
+    timeout_turns = [
+        rec
+        for rec in session_lines
+        if rec["event"] == "turn_action" and rec["source"] == "shot_clock_timeout"
+    ]
+    assert len(timeout_turns) == 2
+
+
+def test_path_traversal_bot_type_rejected_400(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir()
+    # Create an actual checkpoint outside checkpoint_dir to prove traversal is blocked before lookup.
+    NeuralPolicyAgent().save_checkpoint(tmp_path / "evil.pt")
+
+    cfg = AppConfig(
+        checkpoint_dir=ckpt_dir,
+        log_dir=tmp_path / "logs",
+        admin_token="traversal-admin",
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    for bad_bot in ("../evil.pt", "/tmp/evil.pt", "subdir/evil.pt", "..\\evil.pt"):
+        resp = client.post(
+            "/api/sessions",
+            json={
+                "mode": "play",
+                "num_players": 2,
+                "human_seat": 0,
+                "bot_types": [bad_bot],
+                "seed": 11,
+            },
+        )
+        assert resp.status_code == 400, (
+            f"Expected 400 for bot_type={bad_bot!r}, got {resp.status_code}: {resp.text}"
+        )
+
+
+def test_admin_reset_button_seat_skips_zero_stack_and_rejects_busted_seat(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="reset-admin")
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    created = client.post(
+        "/api/sessions",
+        json={
+            "mode": "play",
+            "num_players": 3,
+            "human_seat": 0,
+            "bot_types": ["calling_station", "calling_station"],
+            "starting_stack": 10_000,
+            "seed": 42,
+        },
+    )
+    assert created.status_code == 200
+    sid = created.json()["session_id"]
+    tok = created.json()["seat_token"]
+
+    # Mid-hand reset with seat 1 busted (stack 0) and button_seat=2 -> lands on 2 exactly.
+    reset_ok = client.post(
+        f"/api/admin/sessions/{sid}/reset",
+        headers={"X-Admin-Token": "reset-admin"},
+        json={
+            "seed": 99,
+            "reset_stacks": {0: 5000, 1: 0, 2: 5000},
+            "button_seat": 2,
+        },
+    )
+    assert reset_ok.status_code == 200
+    gt = reset_ok.json()
+    assert gt["button_seat"] == 2
+    assert gt["seats"][1]["stack"] == 0
+    assert gt["seats"][1]["in_hand"] is False
+
+    state_resp = client.get(
+        f"/api/sessions/{sid}/state",
+        headers={"X-Seat-Token": tok},
+    )
+    assert state_resp.status_code == 200
+    assert state_resp.json()["button_seat"] == 2
+
+    # Requesting a 0-stack seat as button_seat must be rejected with HTTP 400.
+    reset_bad = client.post(
+        f"/api/admin/sessions/{sid}/reset",
+        headers={"X-Admin-Token": "reset-admin"},
+        json={
+            "seed": 99,
+            "reset_stacks": {0: 5000, 1: 0, 2: 5000},
+            "button_seat": 1,
+        },
+    )
+    assert reset_bad.status_code == 400
+
+    # Finish the hand and test between-hand reset when seat 0 is busted and button_seat=1.
+    cur = state_resp.json()
+    while cur["hand_in_progress"]:
+        action_val = (
+            int(PokerAction.FOLD)
+            if cur["legal_actions"]["can_fold"]
+            else int(PokerAction.CHECK_CALL)
+        )
+        act = client.post(
+            f"/api/sessions/{sid}/action",
+            headers={"X-Seat-Token": tok},
+            json={"discrete_action": action_val},
+        )
+        assert act.status_code == 200
+        cur = act.json()["state"]
+
+    reset_between = client.post(
+        f"/api/admin/sessions/{sid}/reset",
+        headers={"X-Admin-Token": "reset-admin"},
+        json={
+            "seed": 100,
+            "reset_stacks": {0: 0, 1: 5000, 2: 5000},
+            "button_seat": 1,
+        },
+    )
+    assert reset_between.status_code == 200
+    assert reset_between.json()["button_seat"] == 1
+
+    reset_between_bad = client.post(
+        f"/api/admin/sessions/{sid}/reset",
+        headers={"X-Admin-Token": "reset-admin"},
+        json={
+            "seed": 100,
+            "reset_stacks": {0: 0, 1: 5000, 2: 5000},
+            "button_seat": 0,
+        },
+    )
+    assert reset_between_bad.status_code == 400
+
+
+def test_ambiguous_action_payloads_rejected_400(tmp_path: Path) -> None:
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="ambig-admin")
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    created = client.post(
+        "/api/sessions",
+        json={
+            "mode": "play",
+            "num_players": 2,
+            "human_seat": 0,
+            "bot_types": ["calling_station"],
+            "seed": 7,
+        },
+    )
+    assert created.status_code == 200
+    sid = created.json()["session_id"]
+    tok = created.json()["seat_token"]
+
+    # Ensure human seat 0 is the current actor (button_seat=0 in 2-player makes seat 0 SB/first to act).
+    reset_resp = client.post(
+        f"/api/admin/sessions/{sid}/reset",
+        headers={"X-Admin-Token": "ambig-admin"},
+        json={"seed": 7, "button_seat": 0},
+    )
+    assert reset_resp.status_code == 200
+    assert reset_resp.json()["actor_seat"] == 0
+
+    ambiguous_payloads: list[dict[str, Any]] = [
+        {"discrete_action": int(PokerAction.CHECK_CALL), "raise_to": 500},
+        {"discrete_action": int(PokerAction.CHECK_CALL), "kind": "check_call"},
+        {
+            "discrete_action": int(PokerAction.CHECK_CALL),
+            "raw_action": {"kind": "check_call"},
+        },
+        {
+            "raw_action": {"kind": "check_call"},
+            "kind": "raise_to",
+            "raise_to": 500,
+        },
+        {"raw_action": {"kind": "check_call"}, "raise_to": 500},
+    ]
+    for payload in ambiguous_payloads:
+        resp = client.post(
+            f"/api/sessions/{sid}/action",
+            headers={"X-Seat-Token": tok},
+            json=payload,
+        )
+        assert resp.status_code == 400, (
+            f"Expected 400 for ambiguous payload {payload!r}, got {resp.status_code}"
+        )
+
+    # Confirm valid action still succeeds cleanly afterwards.
+    ok_resp = client.post(
+        f"/api/sessions/{sid}/action",
+        headers={"X-Seat-Token": tok},
+        json={"discrete_action": int(PokerAction.CHECK_CALL)},
+    )
+    assert ok_resp.status_code == 200
+
+
+def test_universal_ppo_saved_checkpoint_end_to_end_play_and_spectator_hud(
+    tmp_path: Path,
+) -> None:
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+    NeuralPolicyAgent(name="UniversalPPO_Test").save_checkpoint(
+        ckpt_dir / DEFAULT_CHECKPOINT_NAME
+    )
+
+    cfg = AppConfig(
+        checkpoint_dir=ckpt_dir,
+        log_dir=tmp_path / "logs",
+        admin_token="ppo-e2e-admin",
+    )
+    bots = {b["id"]: b for b in list_available_bots(cfg)}
+    assert bots["universal_ppo"]["available"] is True
+
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    # 1. Play mode against universal_ppo
+    play_create = client.post(
+        "/api/sessions",
+        json={
+            "mode": "play",
+            "num_players": 2,
+            "human_seat": 0,
+            "bot_types": ["universal_ppo"],
+            "starting_stack": 10_000,
+            "seed": 101,
+        },
+    )
+    assert play_create.status_code == 200
+    play_data = play_create.json()
+    play_sid = play_data["session_id"]
+    play_tok = play_data["seat_token"]
+    play_state = play_data["state"]
+
+    steps = 0
+    while play_state["hand_in_progress"]:
+        act_resp = client.post(
+            f"/api/sessions/{play_sid}/action",
+            headers={"X-Seat-Token": play_tok},
+            json={"discrete_action": int(PokerAction.CHECK_CALL)},
+        )
+        assert act_resp.status_code == 200
+        play_state = act_resp.json()["state"]
+        steps += 1
+        assert steps < 30
+    assert play_state["hand_over"] is True
+
+    # 2. Spectator mode with universal_ppo HUD value_estimate verification
+    spec_create = client.post(
+        "/api/sessions",
+        json={
+            "mode": "spectator",
+            "num_players": 2,
+            "bot_types": ["universal_ppo", "tag"],
+            "starting_stack": 10_000,
+            "seed": 202,
+        },
+    )
+    assert spec_create.status_code == 200
+    spec_data = spec_create.json()
+    spec_sid = spec_data["session_id"]
+    spec_tok = spec_data["seat_token"]
+    spec_state = spec_data["state"]
+
+    saw_ppo_hud = False
+    steps = 0
+    while spec_state["hand_in_progress"]:
+        step_resp = client.post(
+            f"/api/sessions/{spec_sid}/step",
+            headers={"X-Seat-Token": spec_tok},
+        )
+        assert step_resp.status_code == 200
+        body = step_resp.json()
+        hud = body["hud"]
+        assert hud is not None
+        assert len(hud["action_probs"]) == 6
+        assert pytest.approx(sum(hud["action_probs"]), abs=1e-4) == 1.0
+        if hud["bot_type"] == "universal_ppo":
+            assert isinstance(hud["value_estimate"], float)
+            assert math.isfinite(hud["value_estimate"])
+            saw_ppo_hud = True
+        spec_state = body["state"]
+        steps += 1
+        assert steps < 30
+
+    assert saw_ppo_hud is True

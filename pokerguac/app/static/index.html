@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PokerGuac — NLHE Arena &amp; Benchmark</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell deck-2color" data-testid="app-shell">
+    <!-- Top Toolbar -->
+    <header class="top-bar" data-testid="top-bar">
+      <div class="top-bar-left">
+        <div class="brand">
+          <span class="brand-suit">&#9824;</span>
+          <span class="brand-title">PokerGuac</span>
+        </div>
+        <span id="mode-badge" class="badge badge-mode" data-testid="mode-badge">PLAY</span>
+        <div class="meta-pills">
+          <span id="hand-badge" class="meta-pill" data-testid="hand-badge">Hand #1</span>
+          <span id="street-badge" class="meta-pill" data-testid="street-badge">PREFLOP</span>
+          <span id="blinds-badge" class="meta-pill" data-testid="blinds-badge">50 / 100</span>
+        </div>
+        <span id="ws-status" class="ws-pill ws-disconnected" data-testid="ws-status">Connecting</span>
+      </div>
+
+      <div class="top-bar-right">
+        <button type="button" id="toggle-units" class="toolbar-btn" data-testid="toggle-units" title="Toggle Chips / BB display">
+          Units: <strong id="units-label">Chips</strong>
+        </button>
+        <button type="button" id="toggle-deck-style" class="toolbar-btn" data-testid="toggle-deck-style" title="Toggle 2-color / 4-color deck">
+          Deck: <strong id="deck-style-label">2-Color</strong>
+        </button>
+        <button type="button" id="toggle-hotkeys" class="toolbar-btn" data-testid="toggle-hotkeys" title="Toggle keyboard hotkeys">
+          Hotkeys: <strong id="hotkeys-label">ON</strong>
+        </button>
+        <button type="button" id="toggle-confirm-allin" class="toolbar-btn" data-testid="toggle-confirm-allin" title="Toggle All-In confirmation dialog">
+          Confirm All-In: <strong id="confirm-allin-label">OFF</strong>
+        </button>
+        <button type="button" id="btn-new-table" class="toolbar-btn toolbar-btn-primary" data-testid="btn-new-table">
+          New Table
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- Left: Felt Table + Controls -->
+      <section class="table-column">
+        <div class="table-stage" data-testid="table-stage">
+          <div class="poker-table" data-testid="poker-table">
+            <div class="table-rail"></div>
+            <div class="table-felt">
+              <div class="table-watermark">POKERGUAC &bull; NO-LIMIT HOLD'EM</div>
+
+              <!-- Center Pot & Community Cards -->
+              <div class="table-center">
+                <div id="pot-display" class="pot-display" data-testid="pot-display">
+                  <span class="pot-label">POT</span>
+                  <span id="pot-amount" class="pot-amount" data-testid="pot-amount">0</span>
+                  <span id="pot-sub" class="pot-sub">0.0 BB</span>
+                </div>
+                <div id="side-pots" class="side-pots" data-testid="side-pots"></div>
+                <div id="board-cards" class="board-cards" data-testid="board-cards"></div>
+                <div id="hand-result-banner" class="hand-result-banner hidden" data-testid="hand-result-banner">
+                  <span id="hand-result-text"></span>
+                </div>
+              </div>
+
+              <!-- Seats Container (dynamically rendered 2..9 seats) -->
+              <div id="seats-layer" class="seats-layer" data-testid="seats-layer"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Action Control Bar (Play / Benchmark) -->
+        <div id="action-controls" class="control-bar" data-testid="action-controls">
+          <div id="shot-clock-wrap" class="shot-clock-wrap hidden" data-testid="shot-clock-wrap">
+            <div class="shot-clock-track">
+              <div id="shot-clock-bar" class="shot-clock-bar" data-testid="shot-clock-bar"></div>
+            </div>
+            <span id="shot-clock-text" class="shot-clock-text" data-testid="shot-clock-text">30.0s</span>
+          </div>
+
+          <div class="control-rows">
+            <div class="control-row-primary">
+              <div class="control-btn-wrap" data-control="btn-fold">
+                <button type="button" id="btn-fold" class="act-btn act-fold" data-testid="btn-fold">
+                  <span class="btn-label">Fold</span>
+                  <span class="hotkey-hint">F</span>
+                </button>
+              </div>
+              <div class="control-btn-wrap" data-control="btn-check-call">
+                <button type="button" id="btn-check-call" class="act-btn act-call" data-testid="btn-check-call">
+                  <span id="check-call-label" class="btn-label">Check</span>
+                  <span class="hotkey-hint">C</span>
+                </button>
+              </div>
+              <div class="control-btn-wrap" data-control="btn-bet-33">
+                <button type="button" id="btn-bet-33" class="act-btn act-bet" data-testid="btn-bet-33">
+                  <span class="btn-label">33% Pot</span>
+                  <span id="bet-33-val" class="btn-sub"></span>
+                  <span class="hotkey-hint">1</span>
+                </button>
+              </div>
+              <div class="control-btn-wrap" data-control="btn-bet-75">
+                <button type="button" id="btn-bet-75" class="act-btn act-bet" data-testid="btn-bet-75">
+                  <span class="btn-label">75% Pot</span>
+                  <span id="bet-75-val" class="btn-sub"></span>
+                  <span class="hotkey-hint">2</span>
+                </button>
+              </div>
+              <div class="control-btn-wrap" data-control="btn-bet-pot">
+                <button type="button" id="btn-bet-pot" class="act-btn act-bet" data-testid="btn-bet-pot">
+                  <span class="btn-label">Pot</span>
+                  <span id="bet-pot-val" class="btn-sub"></span>
+                  <span class="hotkey-hint">3</span>
+                </button>
+              </div>
+              <div class="control-btn-wrap" data-control="btn-all-in">
+                <button type="button" id="btn-all-in" class="act-btn act-allin" data-testid="btn-all-in">
+                  <span class="btn-label">All-In</span>
+                  <span id="all-in-val" class="btn-sub"></span>
+                  <span class="hotkey-hint">A</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="control-row-sizing">
+              <div class="sizing-group">
+                <label for="bet-input" class="sizing-label">Raise To</label>
+                <input type="range" id="bet-slider" class="bet-slider" data-testid="bet-slider" min="0" max="0" step="1" value="0">
+                <input type="number" id="bet-input" class="bet-input" data-testid="bet-input" min="0" max="0" step="1" value="0">
+                <div class="control-btn-wrap" data-control="btn-raise-submit">
+                  <button type="button" id="btn-raise-submit" class="act-btn act-raise-submit" data-testid="btn-raise-submit">
+                    Raise To
+                  </button>
+                </div>
+              </div>
+
+              <div class="status-and-next">
+                <span id="control-status" class="control-status" data-testid="control-status">Waiting...</span>
+                <button type="button" id="btn-next-hand" class="act-btn act-next-hand hidden" data-testid="btn-next-hand">
+                  Next Hand
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Spectator Control Bar (Spectator Mode Only) -->
+        <div id="spectator-controls" class="control-bar spectator-bar hidden" data-testid="spectator-controls">
+          <div class="spectator-controls-inner">
+            <button type="button" id="btn-step-turn" class="act-btn act-primary" data-testid="btn-step-turn">
+              Step Turn
+            </button>
+            <button type="button" id="btn-autoplay" class="act-btn act-bet" data-testid="btn-autoplay">
+              Autoplay: Play
+            </button>
+            <label class="speed-control" for="autoplay-speed">
+              <span>Speed</span>
+              <input type="range" id="autoplay-speed" data-testid="autoplay-speed" min="100" max="2000" step="50" value="500">
+              <span id="autoplay-speed-label" class="mono">500ms</span>
+            </label>
+            <label class="toggle-chip" for="toggle-reveal-cards">
+              <input type="checkbox" id="toggle-reveal-cards" data-testid="toggle-reveal-cards">
+              <span>Reveal Hole Cards</span>
+            </label>
+            <button type="button" id="btn-spectator-next-hand" class="act-btn act-next-hand hidden" data-testid="btn-spectator-next-hand">
+              Next Hand
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Sidebar: Spectator Policy HUD + Hand History -->
+      <aside class="sidebar" data-testid="sidebar">
+        <!-- Bot Policy HUD (Spectator Mode Only) -->
+        <section id="bot-policy-hud" class="panel hud-panel hidden" data-testid="bot-policy-hud">
+          <div class="panel-header">
+            <span class="panel-title">Bot Policy HUD</span>
+            <span id="hud-critic-value" class="critic-pill" data-testid="hud-critic-value">V(s): --</span>
+          </div>
+          <div class="hud-meta">
+            <span id="hud-actor-info" class="hud-actor-info">Waiting for actor...</span>
+            <span id="hud-last-action" class="hud-last-action"></span>
+          </div>
+          <div id="hud-prob-bars" class="hud-prob-bars" data-testid="hud-prob-bars"></div>
+        </section>
+
+        <!-- Hand History Log -->
+        <section class="panel history-panel">
+          <div class="panel-header">
+            <span class="panel-title">Hand History</span>
+            <span id="history-count" class="history-count">0 actions</span>
+          </div>
+          <div id="hand-history-log" class="hand-history-log" data-testid="hand-history-log"></div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <!-- New Table Configuration Modal -->
+  <div id="new-table-modal" class="modal-backdrop hidden" data-testid="new-table-modal">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="new-table-title">
+      <div class="modal-header">
+        <h2 id="new-table-title">New Poker Table</h2>
+        <button type="button" id="btn-close-modal" class="modal-close" data-testid="btn-close-modal">&times;</button>
+      </div>
+      <form id="new-table-form" class="modal-body">
+        <div class="form-grid">
+          <label class="form-field">
+            <span>Mode</span>
+            <select id="cfg-mode" data-testid="cfg-mode">
+              <option value="play">Play vs. Bot</option>
+              <option value="spectator">Spectator + Bot HUD</option>
+              <option value="benchmark">Benchmark (1280&times;800)</option>
+            </select>
+          </label>
+
+          <label class="form-field">
+            <span>Seats (2&ndash;9)</span>
+            <input type="number" id="cfg-num-players" data-testid="cfg-num-players" min="2" max="9" value="6">
+          </label>
+
+          <label class="form-field">
+            <span>Starting Stack (BB)</span>
+            <input type="number" id="cfg-stack-bb" data-testid="cfg-stack-bb" min="10" max="1000" value="100">
+          </label>
+
+          <label class="form-field">
+            <span>Shot Clock (sec, 0 = Off)</span>
+            <input type="number" id="cfg-shot-clock" data-testid="cfg-shot-clock" min="0" max="120" value="0">
+          </label>
+
+          <label class="form-field form-field-wide">
+            <span>Bot Lineup (comma-separated or single archetype)</span>
+            <select id="cfg-bot-preset" data-testid="cfg-bot-preset">
+              <option value="mixed">Mixed Table (TAG, LAG, Calling Station, Random)</option>
+              <option value="universal_ppo">Universal PPO (if checkpoint available)</option>
+              <option value="tag">All TAG (Tight-Aggressive)</option>
+              <option value="lag">All LAG (Loose-Aggressive)</option>
+              <option value="calling_station">All Calling Station</option>
+              <option value="random">All RandomLegal</option>
+              <option value="custom">Custom Lineup...</option>
+            </select>
+            <input type="text" id="cfg-bot-custom" class="hidden" data-testid="cfg-bot-custom" placeholder="e.g. universal_ppo,tag,lag">
+          </label>
+
+          <label class="form-field">
+            <span>Deck Style</span>
+            <select id="cfg-deck-style" data-testid="cfg-deck-style">
+              <option value="2color">2-Color Classic</option>
+              <option value="4color">4-Color (Blue &diams; / Green &clubs;)</option>
+            </select>
+          </label>
+
+          <div class="form-field form-checks">
+            <label class="check-row">
+              <input type="checkbox" id="cfg-hotkeys" data-testid="cfg-hotkeys" checked>
+              <span>Enable Keyboard Hotkeys</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="cfg-confirm-allin" data-testid="cfg-confirm-allin">
+              <span>Confirm All-In Modal</span>
+            </label>
+            <label class="check-row" id="cfg-reveal-row">
+              <input type="checkbox" id="cfg-reveal-cards" data-testid="cfg-reveal-cards">
+              <span>Reveal Cards (Spectator only)</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="modal-error" class="modal-error hidden" data-testid="modal-error"></div>
+
+        <div class="modal-footer">
+          <button type="button" id="btn-cancel-modal" class="act-btn act-muted" data-testid="btn-cancel-modal">Cancel</button>
+          <button type="submit" id="btn-create-session" class="act-btn act-primary" data-testid="btn-create-session">Start Table</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Confirm All-In Modal -->
+  <div id="confirm-allin-modal" class="modal-backdrop hidden" data-testid="confirm-allin-modal">
+    <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-labelledby="confirm-allin-title">
+      <div class="modal-header">
+        <h2 id="confirm-allin-title">Confirm All-In</h2>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-allin-message" class="confirm-text">Are you sure you want to go All-In?</p>
+        <div class="modal-footer">
+          <button type="button" id="btn-cancel-allin" class="act-btn act-muted" data-testid="btn-cancel-allin">Cancel</button>
+          <button type="button" id="btn-confirm-allin" class="act-btn act-allin" data-testid="btn-confirm-allin">Confirm All-In</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

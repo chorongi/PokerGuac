@@ -31,6 +31,7 @@ dev = [
 [project.scripts]
 pokerguac-train = "pokerguac.agents.cli:train_main"
 pokerguac-eval = "pokerguac.agents.cli:eval_main"
+pokerguac-app = "pokerguac.app.server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
