@@ -15,7 +15,6 @@ class CacheGameStatus(TypedDict):
 
 class CacheGameManager(PokerGameManager):
     tables: List[PokerTable]
-    player_table_assignments: Dict[PokerPlayer, PokerTable]
     waitlist: Dict[TableGameConfig, List[PokerPlayer]]
     cfg: CacheGameConfig
 
@@ -23,11 +22,8 @@ class CacheGameManager(PokerGameManager):
         assert isinstance(cfg, CacheGameConfig)
         super().__init__(cfg)
 
-    def needs_rebalance(self) -> bool:
-        return super().needs_rebalance()
-
-    def rebalance_tables(self) -> None:
-        return super().rebalance_tables()
+    def update_tables(self) -> None:
+        return super().update_tables()
 
     def update_blind(self) -> None:
         pass

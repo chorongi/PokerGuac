@@ -1,15 +1,26 @@
-from typing import Union, Literal, TypedDict, Mapping, Sequence
+from typing import Union, Literal, TypedDict, Mapping, Sequence, OrderedDict
 from .poker import PokerGameType
 
 BlindManagerType = Literal["hand", "time"]
 
 
-class TableGameConfig(TypedDict):
+class TableGameConfig(OrderedDict):
     big_blind: float
     small_blind: float
     min_buy_in: float
     max_buy_in: float
     game_type: PokerGameType
+
+    def __hash__(self):
+        # Creating a tuple of hashable elements to use as the hash
+        hashable_state = (
+            self.big_blind,
+            self.small_blind,
+            self.min_buy_in,
+            self.max_buy_in,
+            self.game_type.value,  # Using the enum value for hashing
+        )
+        return hash(hashable_state)
 
 
 class CacheGameConfig(TypedDict):

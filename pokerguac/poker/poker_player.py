@@ -243,6 +243,12 @@ class PokerPlayer:
         else:
             return False
 
+    def __lt__(self, other):
+        if isinstance(other, PokerPlayer):
+            return self.stack < other.stack
+        else:
+            raise NotImplementedError
+
     def __hash__(self):
         return str.__hash__(self.name)
 

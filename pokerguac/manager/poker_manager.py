@@ -1,23 +1,18 @@
 from ..poker import PokerTable, PokerPlayer
-from typing import List, Dict, Union, Tuple, Optional, TypedDict
+from typing import List, Dict
 from abc import ABC, abstractmethod
-from ..poker.components.constants import MIN_NUM_PLAYERS
-from ..poker import PokerGameType
-from .blind_manager import BlindManager, BlindManagerType
-from ..config import TableGameConfig, CacheGameConfig, TournamentConfig, GameConfig
+from ..config import TableGameConfig, GameConfig
 
 
 class PokerGameManager(ABC):
     tables: List[PokerTable]
     num_entries: int
-    player_table_assignments: Dict[PokerPlayer, PokerTable]
     waitlist: Dict[TableGameConfig, List[PokerPlayer]]
     cfg: GameConfig
 
     def __init__(self, cfg: GameConfig):
         self.tables = []
         self.players = []
-        self.player_table_assignments = {}
         self.cfg = cfg
         self.waitlist = {table_cfg: [] for table_cfg in cfg["table_configs"]}
 
@@ -29,7 +24,6 @@ class PokerGameManager(ABC):
 
     def try_seat_player(self):
         success = True
-        self.update_waitlist()
         while success and self.waitlist:
             success = False
             for table_cfg in self.waitlist:
@@ -71,11 +65,7 @@ class PokerGameManager(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def needs_rebalance(self) -> bool:
-        raise NotImplementedError
-
-    @abstractmethod
-    def rebalance_tables(self) -> None:
+    def update_tables(self) -> None:
         raise NotImplementedError
 
     @abstractmethod
@@ -89,4 +79,8 @@ class PokerGameManager(ABC):
         -------
         A dictionary that contains info about current status of game
         """
+        raise NotImplementedError
+
+    @abstractmethod
+    def run(self) -> None:
         raise NotImplementedError

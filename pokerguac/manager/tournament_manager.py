@@ -1,13 +1,7 @@
 import time
 
-from ..poker import (
-    PokerTable,
-    PokerPlayer,
-    MIN_NUM_PLAYERS,
-    MAX_NUM_PLAYERS,
-    MIN_BLIND_LEVELS,
-)
-from typing import List, Dict, Optional, Tuple, TypedDict
+from ..poker import PokerTable, PokerPlayer
+from typing import List, Dict, Tuple, TypedDict
 from .prize_pool import get_prize_pool
 from .poker_manager import PokerGameManager, GameConfig
 from .blind_manager import (
@@ -15,7 +9,6 @@ from .blind_manager import (
     HandBlindManager,
     TimeBlindManager,
     build_blind_manager,
-    BlindManagerType,
 )
 from ..config import TournamentConfig, TableGameConfig
 
@@ -37,7 +30,8 @@ class TournamentManager(PokerGameManager):
     num_entries: int
     player_table_assignments: Dict[PokerPlayer, PokerTable]
     waitlist: Dict[TableGameConfig, List[PokerPlayer]]
-    blind_manager: Optional[BlindManager]
+    blind_manager: BlindManager
+    elminated_players: List[PokerPlayer]
     player_ranks: List[PokerPlayer]
     cfg: TournamentConfig
     table_cfg: TableGameConfig
@@ -70,29 +64,39 @@ class TournamentManager(PokerGameManager):
         self.blind_manager = build_blind_manager(self.cfg)
         self.table_cfg = self.cfg["table_configs"][0]
         self.waitlist = {self.table_cfg: []}
+        self.elminated_players = []
+        self.player_ranks = []
 
-    def needs_rebalance(self) -> bool:
-        return super().needs_rebalance()
-
-    def rebalance_tables(self) -> None:
-        return super().rebalance_tables()
+    def update_tables(self) -> None:
+        # Handle eliminated players
+        for table in self.tables:
+            for i, player in enumerate(table.players):
+                if player is not None and player.is_eliminated():
+                    table.players[i] = None
+                    self.elminated_players.insert(0, player)
+        # Rebalance tables
+        # TODO: need to implement rebalance tables
+        return super().update_tables()
 
     def update_blind(self) -> None:
-        if isinstance(self.blind_manager, HandBlindManager):
-            game_progress = self.hand_num
-        elif isinstance(self.blind_manager, TimeBlindManager):
-            game_progress = time.time()
-        else:
-            raise ValueError("Unsupported type of blind manager")
-        self.blind_manager.try_update_blind(game_progress)
+        self.blind_manager.try_update_blind(self.get_game_progress())
+        self.table_cfg["big_blind"] = self.blind_manager.blind
+        self.table_cfg["small_blind"] = self.blind_manager.blind // 2
 
     def update_waitlist(self) -> None:
         assert len(self.waitlist) == 1
-        assert self.blind_manager is not None
-        old_blind = list(self.waitlist.keys())[0]
-        new_blind = self.blind_manager.blind
-        self.waitlist[new_blind] = self.waitlist[old_blind]
-        del self.waitlist[old_blind]
+        old_table_cfg = list(self.waitlist.keys())[0]
+        if old_table_cfg != self.table_cfg:
+            self.waitlist[self.table_cfg] = self.waitlist[old_table_cfg]
+            del self.waitlist[old_table_cfg]
+
+    def update_rankings(self) -> None:
+        all_live_players = []
+        for table in self.tables:
+            for player in table.players:
+                if player is not None and not player.is_eliminated():
+                    all_live_players.append(player)
+        self.player_ranks = sorted(all_live_players) + self.elminated_players
 
     def compute_prize_pool(self) -> None:
         self.prize_pool = get_prize_pool(
@@ -100,6 +104,15 @@ class TournamentManager(PokerGameManager):
             self.buy_in,
             len(self.player_ranks),
         )
+
+    def get_game_progress(self):
+        if isinstance(self.blind_manager, HandBlindManager):
+            game_progress = self.hand_num
+        elif isinstance(self.blind_manager, TimeBlindManager):
+            game_progress = time.time()
+        else:
+            raise ValueError("Unsupported type of blind manager")
+        return game_progress
 
     def get_game_status(self) -> TournamentGameStatus:
         total_stack = 0
@@ -115,12 +128,8 @@ class TournamentManager(PokerGameManager):
                     elif player.stack > chip_leader.stack:
                         chip_leader = player
         assert chip_leader is not None
-        assert self.blind_manager is not None
         average_stack = total_stack / num_players
-        if isinstance(self.blind_manager, HandBlindManager):
-            game_progress = self.hand_num
-        else:
-            game_progress = time.time()
+
         return TournamentGameStatus(
             cfg=self.table_cfg,
             num_entries=self.num_entries,
@@ -129,7 +138,49 @@ class TournamentManager(PokerGameManager):
             chip_leader=chip_leader,
             next_blind=self.blind_manager.next_blind(),
             until_next_blind=(
-                self.blind_manager.until_next_blind(game_progress),
+                self.blind_manager.until_next_blind(self.get_game_progress()),
                 self.blind_type,
             ),
         )
+
+    def pause(self):
+        self.blind_manager.pause()
+
+    def reentry_available(self):
+        return self.blind_manager.blind <= self.blind_manager.starting_stack
+
+    def finished(self):
+        if self.reentry_available():
+            return False
+        else:
+            num_living_players = 0
+            for player in self.player_ranks:
+                if not player.is_eliminated():
+                    num_living_players += 1
+            return num_living_players > 1
+
+    def start(self):
+        self.blind_manager.start()
+        for table in self.tables:
+            if table.can_activate():
+                table.activate_table()
+
+    def update(self):
+        # Update player seatings
+        self.update_waitlist()
+        self.try_seat_player()
+        self.update_tables()
+
+        # Update Blind (if criteria met)
+        self.update_blind()
+
+        # Update Player rankings
+        self.update_rankings()
+
+        # Update Prize Pool
+        self.compute_prize_pool()
+
+    def run(self):
+        self.start()
+        while not self.finished():
+            self.update()
