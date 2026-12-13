@@ -1,32 +1,49 @@
-# compilation and distribution
-__pycache__
-_ext
-*.pyc
-*.pyd
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
 *.so
-*.dll
+_ext/
+
+# Distribution / packaging
 *.egg-info/
+.eggs/
 build/
 dist/
 wheels/
+
+# Virtual environments
+.venv/
+venv/
 *.venv
 
-# Editor temporaries
+# Pytest / linters / coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Model checkpoints, RL training logs, Lightning & Comet local runs
+checkpoints/
+logs/
+lightning_logs/
+.cometml-runs/
+*.ckpt
+*.pt
+*.pth
+*.pkl
+*.npy
+
+# Local secrets
+.env
+.env.*
+
+# Editor temporaries & settings
 *.swn
 *.swo
 *.swp
 *~
-
-# editor settings
-.idea
-.vscode
-_darcs
-
-# pytorch/python/numpy formats
-*.pth
-*.pkl
-*.npy
-*.ts
-
-# folders
-assets/poker_deck/*
+.idea/
+.vscode/
+.DS_Store
