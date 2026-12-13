@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pokerguac.eval.duplicate import DuplicateEvalResult, evaluate_duplicate_deal
 from pokerguac.eval.invariants import (
     run_random_hands_invariant_check,
     verify_action_mask,
@@ -11,6 +12,8 @@ from pokerguac.eval.invariants import (
 )
 
 __all__ = [
+    "DuplicateEvalResult",
+    "evaluate_duplicate_deal",
     "verify_hand_conservation",
     "verify_card_disjointness",
     "verify_action_mask",

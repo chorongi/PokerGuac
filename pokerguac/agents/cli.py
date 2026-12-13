@@ -1,0 +1,497 @@
+"""Command-line entrypoints for Masked PPO training (pokerguac-train) and Duplicate-Deal eval (pokerguac-eval)."""
+
+from __future__ import annotations
+
+try:
+    import comet_ml  # noqa: F401
+except ImportError:
+    comet_ml = None  # type: ignore[assignment]
+
+import argparse
+from collections.abc import Sequence
+import os
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+import lightning as L
+import torch
+
+from pokerguac.agents.base import AgentPolicy
+from pokerguac.agents.heuristics import make_heuristic_agent
+from pokerguac.agents.network import NeuralPolicyAgent
+from pokerguac.agents.ppo_lightning import (
+    LeducPassiveAgent,
+    LeducRandomLegalAgent,
+    PokerPPOLightningModule,
+    build_comet_logger,
+    evaluate_leduc_duplicate,
+)
+from pokerguac.agents.registry import (
+    CheckpointRegistry,
+    DEFAULT_CHECKPOINT_NAME,
+    DEFAULT_COMET_ARTIFACT,
+    DEFAULT_COMET_PROJECT,
+    upload_checkpoint_to_comet,
+)
+from pokerguac.eval.duplicate import DuplicateEvalResult, evaluate_duplicate_deal
+
+
+def _resolve_trainer_device(device_str: str) -> tuple[str, int | list[int]]:
+    key = device_str.strip().lower()
+    if key == "auto":
+        return ("gpu", 1) if torch.cuda.is_available() else ("cpu", 1)
+    if key == "cpu":
+        return ("cpu", 1)
+    if key in ("cuda", "gpu"):
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"Requested --device {device_str!r}, but CUDA is not available")
+        return ("gpu", 1)
+    if key.startswith("cuda:"):
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"Requested --device {device_str!r}, but CUDA is not available")
+        gpu_idx = int(key.split(":", 1)[1])
+        return ("gpu", [gpu_idx])
+    raise ValueError(
+        f"Unsupported --device {device_str!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:N'"
+    )
+
+
+def _parse_int_list(raw: str) -> tuple[int, ...]:
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"Expected comma-separated integers, got {raw!r}")
+    return tuple(int(p) for p in parts)
+
+
+def _build_train_parser(prog: str = "pokerguac-train") -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Train PokerGuac Universal Multi-Table NLHE or Leduc Masked PPO policy.",
+    )
+    parser.add_argument(
+        "--game",
+        choices=("nlhe", "leduc"),
+        default="nlhe",
+        help="Target game environment ('nlhe' universal multi-table or 'leduc' sanity check).",
+    )
+    parser.add_argument(
+        "--iterations",
+        type=int,
+        default=50,
+        help="Number of PPO rollout-and-update iterations (Lightning epochs).",
+    )
+    parser.add_argument(
+        "--num-envs",
+        type=int,
+        default=32,
+        help="Number of parallel game instances for batched rollout collection.",
+    )
+    parser.add_argument(
+        "--steps-per-iter",
+        type=int,
+        default=2048,
+        help="On-policy transitions collected per PPO iteration.",
+    )
+    parser.add_argument(
+        "--minibatch-size",
+        type=int,
+        default=256,
+        help="PPO SGD minibatch size.",
+    )
+    parser.add_argument(
+        "--update-epochs",
+        type=int,
+        default=4,
+        help="Number of PPO passes per rollout batch.",
+    )
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=None,
+        help="Adam learning rate (defaults to 3e-4 for nlhe, 1.5e-3 for leduc).",
+    )
+    parser.add_argument(
+        "--hidden-dim",
+        type=int,
+        default=None,
+        help="Residual MLP hidden width (defaults to 256 for nlhe, 128 for leduc).",
+    )
+    parser.add_argument(
+        "--num-blocks",
+        type=int,
+        default=None,
+        help="Number of ResidualMLPBlock layers (defaults to 3 for nlhe, 2 for leduc).",
+    )
+    parser.add_argument(
+        "--table-formats",
+        type=str,
+        default="2,3,6,9",
+        help="Comma-separated NLHE seat counts for multi-table league training.",
+    )
+    parser.add_argument(
+        "--ctde",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable 684-dim centralized CTDE critic during NLHE training.",
+    )
+    parser.add_argument(
+        "--snapshot-interval",
+        type=int,
+        default=None,
+        help="Add a LeaguePool snapshot every N iterations (defaults to max(1, iterations // 16)).",
+    )
+    parser.add_argument(
+        "--eval-interval",
+        type=int,
+        default=5,
+        help="Run Duplicate-Deal evaluation every N iterations (0 to disable).",
+    )
+    parser.add_argument(
+        "--eval-deals",
+        type=int,
+        default=40,
+        help="Number of rotational Duplicate-Deal decks per periodic evaluation.",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Compute device: 'auto', 'cpu', 'cuda', or 'cuda:N'.",
+    )
+    parser.add_argument(
+        "--comet",
+        action=argparse.BooleanOptionalAction,
+        default=bool(os.environ.get("COMET_API_KEY")),
+        help="Enable or disable Comet ML experiment logging (--comet / --no-comet).",
+    )
+    parser.add_argument(
+        "--comet-offline",
+        action="store_true",
+        default=False,
+        help="Force CometLogger into local offline mode when --comet is enabled.",
+    )
+    parser.add_argument(
+        "--project",
+        type=str,
+        default=os.environ.get("POKERGUAC_COMET_PROJECT", DEFAULT_COMET_PROJECT),
+        help="Comet ML project name (default: 'poker').",
+    )
+    parser.add_argument(
+        "--experiment-name",
+        type=str,
+        default=None,
+        help="Optional Comet ML experiment name.",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=f"checkpoints/{DEFAULT_CHECKPOINT_NAME}",
+        help="Destination path for saved policy checkpoint.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Master random seed.",
+    )
+    return parser
+
+
+def _build_eval_parser(prog: str = "pokerguac-eval") -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Run N-seat rotational Duplicate-Deal benchmark evaluation.",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=DEFAULT_CHECKPOINT_NAME,
+        help="Checkpoint path or registry filename (used when --agent is 'ppo').",
+    )
+    parser.add_argument(
+        "--agent",
+        type=str,
+        default="ppo",
+        choices=("ppo", "tag", "lag", "calling_station", "random"),
+        help="Candidate policy type to benchmark.",
+    )
+    parser.add_argument(
+        "--opponents",
+        type=str,
+        default="random,calling_station,tag,lag",
+        help="Comma-separated baseline opponent kinds to test against.",
+    )
+    parser.add_argument(
+        "--num-players",
+        type=str,
+        default="2,6",
+        help="Comma-separated table sizes (e.g. '2,6' or '6').",
+    )
+    parser.add_argument(
+        "--num-deals",
+        type=int,
+        default=100,
+        help="Number of rotational Duplicate-Deal decks per matchup.",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cpu",
+        help="Torch inference device for neural candidate ('cpu' recommended).",
+    )
+    parser.add_argument(
+        "--deterministic",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use greedy argmax actions for the candidate agent.",
+    )
+    parser.add_argument(
+        "--allow-remote",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Allow Comet/URL fallback if local checkpoint is missing.",
+    )
+    parser.add_argument(
+        "--project",
+        type=str,
+        default=DEFAULT_COMET_PROJECT,
+        help="Comet ML project name for remote checkpoint lookup (default: 'poker').",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Evaluation seed.",
+    )
+    return parser
+
+
+def format_duplicate_report_table(
+    rows: Sequence[tuple[str, DuplicateEvalResult]],
+) -> str:
+    """Format Duplicate-Deal evaluation results as an aligned benchmark report table."""
+    header = (
+        f"{'Candidate':<16} | {'Opponent':<16} | {'Seats':>5} | {'Deals':>6} | "
+        f"{'Hands':>7} | {'bb/100':>10} | {'95% CI':>10} | {'Time(s)':>7}"
+    )
+    sep = "-" * len(header)
+    lines = [sep, header, sep]
+    for opp_name, res in rows:
+        lines.append(
+            f"{res.candidate_name:<16} | {opp_name:<16} | {res.num_players:>5d} | "
+            f"{res.num_deals:>6d} | {res.total_hands:>7d} | "
+            f"{res.bb_per_100:>+10.2f} | {'+/-' + f'{res.ci_95_bb_per_100:.2f}':>10} | "
+            f"{res.elapsed_sec:>7.2f}"
+        )
+    lines.append(sep)
+    return "\n".join(lines)
+
+
+def train_main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for ``pokerguac-train``."""
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] == "train":
+        args_list = args_list[1:]
+
+    args = _build_train_parser().parse_args(args_list)
+    accelerator, devices = _resolve_trainer_device(args.device)
+    if accelerator == "gpu":
+        torch.set_float32_matmul_precision("high")
+    table_formats = _parse_int_list(args.table_formats)
+    snapshot_interval = (
+        int(args.snapshot_interval)
+        if args.snapshot_interval is not None
+        else max(1, int(args.iterations) // 16)
+    )
+
+    module = PokerPPOLightningModule(
+        game=args.game,
+        num_envs=args.num_envs,
+        rollout_steps=args.steps_per_iter,
+        minibatch_size=args.minibatch_size,
+        update_epochs=args.update_epochs,
+        lr=args.lr,
+        hidden_dim=args.hidden_dim,
+        num_blocks=args.num_blocks,
+        use_ctde=args.ctde,
+        table_formats=table_formats,
+        snapshot_interval=snapshot_interval,
+        eval_interval=args.eval_interval,
+        eval_deals=args.eval_deals,
+        seed=args.seed,
+    )
+
+    comet_logger: Any = False
+    if args.comet:
+        exp_name = args.experiment_name or f"pokerguac-{args.game}-ppo"
+        comet_logger = build_comet_logger(
+            project_name=args.project,
+            experiment_name=exp_name,
+            offline=args.comet_offline,
+        )
+
+    trainer = L.Trainer(
+        max_epochs=args.iterations,
+        accelerator=accelerator,
+        devices=devices,
+        logger=comet_logger,
+        enable_checkpointing=False,
+        enable_model_summary=False,
+        enable_progress_bar=sys.stdout.isatty(),
+        log_every_n_steps=1,
+    )
+    t_start = time.perf_counter()
+    trainer.fit(module)
+    elapsed_sec = max(time.perf_counter() - t_start, 1e-6)
+    total_transitions = int(args.iterations) * int(args.steps_per_iter)
+    steps_per_sec = total_transitions / elapsed_sec
+
+    out_path = Path(args.output)
+    policy_name = "UniversalPPO" if args.game == "nlhe" else "LeducPPO"
+    policy = module.export_policy(device="cpu", name=policy_name)
+    saved_path = policy.save_checkpoint(
+        out_path,
+        metadata={
+            "game": args.game,
+            "iterations": args.iterations,
+            "num_envs": args.num_envs,
+            "steps_per_iter": args.steps_per_iter,
+            "total_transitions": total_transitions,
+            "elapsed_sec": round(elapsed_sec, 2),
+            "steps_per_sec": round(steps_per_sec, 1),
+            "table_formats": list(table_formats),
+            "use_ctde": bool(args.ctde and args.game == "nlhe"),
+            "final_metrics": dict(module.last_metrics),
+        },
+    )
+
+    if args.comet and comet_logger is not False and hasattr(comet_logger, "experiment"):
+        exp = comet_logger.experiment
+        if hasattr(exp, "log_metrics"):
+            exp.log_metrics(
+                {
+                    "train/total_transitions": total_transitions,
+                    "train/elapsed_sec": elapsed_sec,
+                    "train/steps_per_sec": steps_per_sec,
+                }
+            )
+        artifact_name = (
+            DEFAULT_COMET_ARTIFACT
+            if args.game == "nlhe"
+            else "pokerguac-leduc-ppo"
+        )
+        upload_checkpoint_to_comet(
+            checkpoint_path=saved_path,
+            experiment=exp,
+            artifact_name=artifact_name,
+        )
+        exp_key = exp.get_key() if hasattr(exp, "get_key") else getattr(exp, "id", "")
+        raw_url = str(getattr(exp, "url", "") or "").split("?", 1)[0]
+        secret = os.environ.get("COMET_API_KEY", "").strip()
+        if secret:
+            exp_key = str(exp_key).replace(secret, "[REDACTED]")
+            raw_url = raw_url.replace(secret, "[REDACTED]")
+        print(f"Comet experiment key: {exp_key}")
+        if raw_url:
+            print(f"Comet experiment URL: {raw_url}")
+        if hasattr(exp, "end"):
+            exp.end()
+
+    print(
+        f"Training summary: {total_transitions:,} transitions across {args.iterations} iterations "
+        f"in {elapsed_sec:.1f}s ({steps_per_sec:,.1f} steps/sec)"
+    )
+    print(f"Saved trained {args.game.upper()} policy checkpoint to {saved_path}")
+    return 0
+
+
+def _load_eval_candidate(args: argparse.Namespace) -> AgentPolicy:
+    if args.agent != "ppo":
+        return make_heuristic_agent(args.agent)
+
+    ckpt_arg = Path(args.checkpoint)
+    if ckpt_arg.is_file():
+        return NeuralPolicyAgent.load_checkpoint(ckpt_arg, map_location=args.device)
+
+    registry = CheckpointRegistry(comet_project=args.project)
+    return registry.load_policy(
+        name=args.checkpoint,
+        device=args.device,
+        allow_remote=args.allow_remote,
+    )
+
+
+def eval_main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for ``pokerguac-eval``."""
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] == "eval":
+        args_list = args_list[1:]
+
+    args = _build_eval_parser().parse_args(args_list)
+    candidate = _load_eval_candidate(args)
+
+    # Detect Leduc checkpoint automatically if obs_dim == 39 / action_dim == 3.
+    if isinstance(candidate, NeuralPolicyAgent) and candidate.action_dim == 3:
+        vs_rand = 100.0 * evaluate_leduc_duplicate(
+            candidate,
+            LeducRandomLegalAgent(),
+            repeats=max(1, args.num_deals // 30),
+            seed=args.seed,
+            deterministic_candidate=args.deterministic,
+        )
+        vs_pass = 100.0 * evaluate_leduc_duplicate(
+            candidate,
+            LeducPassiveAgent(),
+            repeats=max(1, args.num_deals // 30),
+            seed=args.seed + 1,
+            deterministic_candidate=args.deterministic,
+        )
+        print(
+            f"Leduc Duplicate Report ({candidate.name}): "
+            f"vs LeducRandomLegal = {vs_rand:+.2f} chips/100 | "
+            f"vs LeducPassive = {vs_pass:+.2f} chips/100"
+        )
+        return 0
+
+    player_counts = _parse_int_list(args.num_players)
+    opp_kinds = [k.strip() for k in args.opponents.split(",") if k.strip()]
+
+    report_rows: list[tuple[str, DuplicateEvalResult]] = []
+    for n_players in player_counts:
+        for opp_kind in opp_kinds:
+            opponents = [make_heuristic_agent(opp_kind) for _ in range(n_players - 1)]
+            opp_label = opponents[0].name
+            res = evaluate_duplicate_deal(
+                candidate=candidate,
+                opponents=opponents,
+                num_players=n_players,
+                num_deals=args.num_deals,
+                seed=args.seed,
+                deterministic_candidate=args.deterministic,
+            )
+            report_rows.append((opp_label, res))
+
+    print(format_duplicate_report_table(report_rows))
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Unified dispatcher for ``python -m pokerguac.agents.cli {train,eval} ...``."""
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if not args_list or args_list[0] in ("-h", "--help"):
+        print("Usage: python -m pokerguac.agents.cli {train,eval} [options]")
+        return 0
+    subcmd = args_list[0].strip().lower()
+    if subcmd == "train":
+        return train_main(args_list[1:])
+    if subcmd == "eval":
+        return eval_main(args_list[1:])
+    raise SystemExit(
+        f"Unknown subcommand {args_list[0]!r}; expected 'train' or 'eval'."
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
