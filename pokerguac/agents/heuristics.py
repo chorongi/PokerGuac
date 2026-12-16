@@ -208,6 +208,18 @@ def _decode_obs(obs_dict: Mapping[str, np.ndarray]) -> dict[str, object]:
         seats_to_btn = sum(1 for s in occupied_slots if 0 < s <= btn_slot)
         late_position = is_btn or seats_to_btn <= 1
 
+    if is_bb:
+        players_behind = 0
+    elif is_sb and not is_btn:
+        players_behind = 1
+    elif is_btn:
+        players_behind = 1 if num_seated == 2 else 2
+    elif btn_slot is not None:
+        seats_to_btn = sum(1 for s in occupied_slots if 0 < s <= btn_slot)
+        players_behind = 2 + seats_to_btn
+    else:
+        players_behind = max(1, num_seated - 2)
+
     strength = (
         preflop_hand_strength(hole_cards)
         if street == 0 or len(board_cards) < 3
@@ -227,6 +239,7 @@ def _decode_obs(obs_dict: Mapping[str, np.ndarray]) -> dict[str, object]:
         "is_sb": is_sb,
         "is_bb": is_bb,
         "late_position": late_position,
+        "players_behind": players_behind,
         "hero_stack_bb": hero_stack_bb,
         "hero_street_bet_bb": hero_street_bet_bb,
         "effective_stack_bb": effective_stack_bb,
@@ -308,67 +321,110 @@ class TightAggressiveAgent(AgentPolicy):
         mask: np.ndarray = ctx["mask"]  # type: ignore[assignment]
         street: int = ctx["street"]  # type: ignore[assignment]
         strength: float = ctx["strength"]  # type: ignore[assignment]
+        total_pot_bb: float = ctx["total_pot_bb"]  # type: ignore[assignment]
         cost_to_call_bb: float = ctx["cost_to_call_bb"]  # type: ignore[assignment]
         pot_odds: float = ctx["pot_odds"]  # type: ignore[assignment]
         late_pos: bool = ctx["late_position"]  # type: ignore[assignment]
+        is_btn: bool = ctx["is_btn"]  # type: ignore[assignment]
+        is_sb: bool = ctx["is_sb"]  # type: ignore[assignment]
+        is_bb: bool = ctx["is_bb"]  # type: ignore[assignment]
+        players_behind: int = ctx["players_behind"]  # type: ignore[assignment]
         num_active: int = ctx["num_active"]  # type: ignore[assignment]
+        num_seated: int = ctx["num_seated"]  # type: ignore[assignment]
         hero_street_bet_bb: float = ctx["hero_street_bet_bb"]  # type: ignore[assignment]
         eff_stack_bb: float = ctx["effective_stack_bb"]  # type: ignore[assignment]
 
         facing_bet = cost_to_call_bb > 1e-6
 
         if street == 0:
-            pos_relax = 0.06 if late_pos else 0.0
-            table_tighten = 0.015 * max(0, num_active - 2)
-            open_thresh = 0.45 - pos_relax + table_tighten
-            three_bet_thresh = 0.68 - 0.03 * (1.0 if late_pos else 0.0)
-            call_thresh = 0.37 - pos_relax + table_tighten
+            # Positional RFI threshold (calibrates 6-Max TAG ~22/18, widens HU, tightens 9-Max).
+            open_thresh = 0.238 + 0.020 * min(players_behind, 7)
+            if num_seated == 2:
+                open_thresh -= 0.025
+            elif num_seated >= 7:
+                open_thresh += 0.015
+
+            in_steal_pos = is_btn or is_sb or players_behind <= 3
+            three_bet_thresh = 0.47 - (0.03 if in_steal_pos else 0.0)
+            if num_seated == 2:
+                three_bet_thresh -= 0.04
 
             facing_raise = cost_to_call_bb > 1.05 or (
                 hero_street_bet_bb > 1.05 and facing_bet
             )
+            facing_3bet = (
+                hero_street_bet_bb > 1.05 and facing_bet
+            ) or cost_to_call_bb > 4.5
 
             if not facing_bet:
+                # BB facing limps: iso-raise strong hands, check everything else.
                 if strength >= open_thresh:
                     return _distribute_over_preferred(
                         mask,
                         [
                             (PokerAction.BET_75_POT, 0.70),
-                            (PokerAction.BET_POT, 0.25),
-                            (PokerAction.BET_33_POT, 0.05),
+                            (PokerAction.BET_POT, 0.30),
                         ],
                     )
                 return _distribute_over_preferred(mask, [(PokerAction.CHECK_CALL, 1.0)])
 
             if not facing_raise:
-                # Limped / unopened pot facing BB (or SB complete).
+                # Unopened pot (raise-or-fold) or limped pot (raise or selective over-limp).
+                limped_pot = total_pot_bb > 1.55
                 if strength >= open_thresh:
                     return _distribute_over_preferred(
                         mask,
                         [
-                            (PokerAction.BET_75_POT, 0.65),
-                            (PokerAction.BET_POT, 0.25),
-                            (PokerAction.CHECK_CALL, 0.10),
+                            (PokerAction.BET_75_POT, 0.70),
+                            (PokerAction.BET_POT, 0.30),
                         ],
                     )
-                if strength >= call_thresh and pot_odds <= 0.35:
+                if limped_pot and strength >= 0.31 and pot_odds <= 0.35:
                     return _distribute_over_preferred(
                         mask, [(PokerAction.CHECK_CALL, 1.0)]
                     )
                 return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
 
-            # Facing a preflop raise.
+            # Facing a 3-bet / 4-bet or large shove.
+            if facing_3bet:
+                if strength >= 0.62:
+                    prefs: list[tuple[PokerAction, float]] = [
+                        (PokerAction.BET_POT, 0.60),
+                        (PokerAction.BET_75_POT, 0.40),
+                    ]
+                    if eff_stack_bb <= 35.0 and strength >= 0.70:
+                        prefs.append((PokerAction.ALL_IN, 0.40))
+                    return _distribute_over_preferred(mask, prefs)
+                if cost_to_call_bb > 0.40 * max(eff_stack_bb, 1.0):
+                    if strength >= 0.52:
+                        return _distribute_over_preferred(
+                            mask, [(PokerAction.CHECK_CALL, 1.0)]
+                        )
+                    return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
+                call_vs_3b = max(0.45, 0.65 * pot_odds + 0.22)
+                if strength >= call_vs_3b:
+                    return _distribute_over_preferred(
+                        mask, [(PokerAction.CHECK_CALL, 1.0)]
+                    )
+                return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
+
+            # Facing a single preflop open raise.
             if strength >= three_bet_thresh:
-                prefs: list[tuple[PokerAction, float]] = [
-                    (PokerAction.BET_POT, 0.55),
-                    (PokerAction.BET_75_POT, 0.35),
-                    (PokerAction.CHECK_CALL, 0.10),
+                prefs = [
+                    (PokerAction.BET_POT, 0.60),
+                    (PokerAction.BET_75_POT, 0.40),
                 ]
-                if eff_stack_bb <= 25.0 and strength >= 0.76:
+                if eff_stack_bb <= 25.0 and strength >= 0.72:
                     prefs.append((PokerAction.ALL_IN, 0.35))
                 return _distribute_over_preferred(mask, prefs)
 
-            adj_call = max(call_thresh, pot_odds + 0.12)
+            pos_call_relax = 0.05 if is_bb else (0.03 if in_steal_pos else 0.0)
+            if num_seated == 2:
+                pos_call_relax += 0.04
+            adj_call = max(
+                0.37 - pos_call_relax,
+                0.50 * pot_odds + 0.22 - pos_call_relax,
+            )
             if strength >= adj_call and cost_to_call_bb <= 0.35 * max(eff_stack_bb, 1.0):
                 return _distribute_over_preferred(mask, [(PokerAction.CHECK_CALL, 1.0)])
             return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
@@ -439,24 +495,40 @@ class LooseAggressiveAgent(AgentPolicy):
         mask: np.ndarray = ctx["mask"]  # type: ignore[assignment]
         street: int = ctx["street"]  # type: ignore[assignment]
         strength: float = ctx["strength"]  # type: ignore[assignment]
+        total_pot_bb: float = ctx["total_pot_bb"]  # type: ignore[assignment]
         cost_to_call_bb: float = ctx["cost_to_call_bb"]  # type: ignore[assignment]
         pot_odds: float = ctx["pot_odds"]  # type: ignore[assignment]
         late_pos: bool = ctx["late_position"]  # type: ignore[assignment]
+        is_btn: bool = ctx["is_btn"]  # type: ignore[assignment]
         is_sb: bool = ctx["is_sb"]  # type: ignore[assignment]
+        is_bb: bool = ctx["is_bb"]  # type: ignore[assignment]
+        players_behind: int = ctx["players_behind"]  # type: ignore[assignment]
         num_active: int = ctx["num_active"]  # type: ignore[assignment]
+        num_seated: int = ctx["num_seated"]  # type: ignore[assignment]
         hero_street_bet_bb: float = ctx["hero_street_bet_bb"]  # type: ignore[assignment]
         eff_stack_bb: float = ctx["effective_stack_bb"]  # type: ignore[assignment]
 
         facing_bet = cost_to_call_bb > 1e-6
 
         if street == 0:
-            steal_bonus = 0.09 if (late_pos or is_sb) else 0.0
-            open_thresh = 0.33 - steal_bonus
-            three_bet_thresh = 0.54 - 0.05 * (1.0 if late_pos else 0.0)
-            call_thresh = 0.26 - 0.5 * steal_bonus
+            # Positional RFI threshold (calibrates 6-Max LAG ~35/28, widens HU, tightens 9-Max).
+            open_thresh = 0.140 + 0.018 * min(players_behind, 7)
+            if num_seated == 2:
+                open_thresh -= 0.015
+            elif num_seated >= 7:
+                open_thresh += 0.015
+
+            in_steal_pos = is_btn or is_sb or players_behind <= 3
+            three_bet_thresh = 0.38 - (0.04 if in_steal_pos else 0.0)
+            if num_seated == 2:
+                three_bet_thresh -= 0.01
+
             facing_raise = cost_to_call_bb > 1.05 or (
                 hero_street_bet_bb > 1.05 and facing_bet
             )
+            facing_3bet = (
+                hero_street_bet_bb > 1.05 and facing_bet
+            ) or cost_to_call_bb > 4.5
 
             if not facing_bet:
                 if strength >= open_thresh:
@@ -471,34 +543,63 @@ class LooseAggressiveAgent(AgentPolicy):
                 return _distribute_over_preferred(mask, [(PokerAction.CHECK_CALL, 1.0)])
 
             if not facing_raise:
+                limped_pot = total_pot_bb > 1.55
                 if strength >= open_thresh:
                     return _distribute_over_preferred(
                         mask,
                         [
-                            (PokerAction.BET_75_POT, 0.50),
-                            (PokerAction.BET_POT, 0.35),
-                            (PokerAction.BET_33_POT, 0.10),
-                            (PokerAction.CHECK_CALL, 0.05),
+                            (PokerAction.BET_75_POT, 0.55),
+                            (PokerAction.BET_POT, 0.30),
+                            (PokerAction.BET_33_POT, 0.15),
                         ],
                     )
-                if strength >= call_thresh and pot_odds <= 0.40:
+                if limped_pot and strength >= 0.25 and pot_odds <= 0.40:
                     return _distribute_over_preferred(
                         mask, [(PokerAction.CHECK_CALL, 1.0)]
                     )
                 return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
 
-            # Facing a preflop raise.
+            # Facing a 3-bet / 4-bet or large shove.
+            if facing_3bet:
+                if strength >= 0.58:
+                    prefs: list[tuple[PokerAction, float]] = [
+                        (PokerAction.BET_POT, 0.55),
+                        (PokerAction.BET_75_POT, 0.45),
+                    ]
+                    if eff_stack_bb <= 35.0 and strength >= 0.68:
+                        prefs.append((PokerAction.ALL_IN, 0.35))
+                    return _distribute_over_preferred(mask, prefs)
+                if cost_to_call_bb > 0.40 * max(eff_stack_bb, 1.0):
+                    if strength >= 0.47:
+                        return _distribute_over_preferred(
+                            mask, [(PokerAction.CHECK_CALL, 1.0)]
+                        )
+                    return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
+                call_vs_3b = max(0.42, 0.65 * pot_odds + 0.18)
+                if strength >= call_vs_3b:
+                    return _distribute_over_preferred(
+                        mask, [(PokerAction.CHECK_CALL, 1.0)]
+                    )
+                return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
+
+            # Facing a single preflop open raise.
             if strength >= three_bet_thresh:
-                prefs: list[tuple[PokerAction, float]] = [
-                    (PokerAction.BET_POT, 0.45),
-                    (PokerAction.BET_75_POT, 0.40),
-                    (PokerAction.CHECK_CALL, 0.15),
+                prefs = [
+                    (PokerAction.BET_POT, 0.50),
+                    (PokerAction.BET_75_POT, 0.50),
                 ]
-                if eff_stack_bb <= 18.0 and strength >= 0.58:
+                if eff_stack_bb <= 25.0 and strength >= 0.70:
                     prefs.append((PokerAction.ALL_IN, 0.35))
                 return _distribute_over_preferred(mask, prefs)
 
-            if strength >= max(call_thresh, pot_odds + 0.07):
+            pos_call_relax = 0.05 if is_bb else (0.03 if in_steal_pos else 0.0)
+            if num_seated == 2:
+                pos_call_relax += 0.03
+            adj_call = max(
+                0.30 - pos_call_relax,
+                0.50 * pot_odds + 0.14 - pos_call_relax,
+            )
+            if strength >= adj_call and cost_to_call_bb <= 0.35 * max(eff_stack_bb, 1.0):
                 return _distribute_over_preferred(mask, [(PokerAction.CHECK_CALL, 1.0)])
             return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
 

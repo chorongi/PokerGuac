@@ -178,8 +178,8 @@ Verified N-seat rotational Duplicate-Deal benchmark results for a **100-iteratio
 
 | Format | Deals / Total Hands | vs `RandomLegal` | vs `CallingStation` | vs `TAG` | vs `LAG` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Heads-Up (`2p`)** | `400` / `800` | `+480.30 ± 266.20 bb/100` | `+1187.08 ± 289.54 bb/100` | `-154.51 ± 135.17 bb/100` | `-140.46 ± 155.94 bb/100` |
-| **6-Max (`6p`)** | `250` / `1,500` | `+501.72 ± 214.13 bb/100` | `+1079.81 ± 406.43 bb/100` | `-74.53 ± 81.58 bb/100` | `-29.23 ± 86.49 bb/100` |
+| **Heads-Up (`2p`)** | `400` / `800` | `+480.30 ± 266.20 bb/100` | `+1187.08 ± 289.54 bb/100` | `-77.17 ± 136.51 bb/100` | `-168.65 ± 158.77 bb/100` |
+| **6-Max (`6p`)** | `250` / `1,500` | `+501.72 ± 214.13 bb/100` | `+1079.81 ± 406.43 bb/100` | `-92.99 ± 74.36 bb/100` | `-28.54 ± 66.65 bb/100` |
 
 > **Note:** These figures are from a short 6-minute `100`-iteration (`204,800`-step) baseline training run (`pokerguac-train`) and scale further with longer training (`--iterations 300+`).
 
