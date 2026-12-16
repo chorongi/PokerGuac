@@ -26,6 +26,7 @@ from pokerguac.agents.base import AgentPolicy
 from pokerguac.agents.heuristics import (
     CallingStationAgent,
     LooseAggressiveAgent,
+    NitAgent,
     RandomLegalAgent,
     TightAggressiveAgent,
 )
@@ -357,6 +358,7 @@ class VectorizedLeagueRolloutCollector:
         self._heuristics: tuple[AgentPolicy, ...] = (
             RandomLegalAgent(),
             CallingStationAgent(),
+            NitAgent(),
             TightAggressiveAgent(),
             LooseAggressiveAgent(),
         )

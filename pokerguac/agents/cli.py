@@ -214,13 +214,13 @@ def _build_eval_parser(prog: str = "pokerguac-eval") -> argparse.ArgumentParser:
         "--agent",
         type=str,
         default="ppo",
-        choices=("ppo", "tag", "lag", "calling_station", "random"),
+        choices=("ppo", "nit", "tight_passive", "tag", "lag", "calling_station", "random"),
         help="Candidate policy type to benchmark.",
     )
     parser.add_argument(
         "--opponents",
         type=str,
-        default="random,calling_station,tag,lag",
+        default="random,calling_station,nit,tag,lag",
         help="Comma-separated baseline opponent kinds to test against.",
     )
     parser.add_argument(
