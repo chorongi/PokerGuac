@@ -236,15 +236,16 @@
           <label class="form-field form-field-wide">
             <span>Bot Lineup (comma-separated or single archetype)</span>
             <select id="cfg-bot-preset" data-testid="cfg-bot-preset">
-              <option value="mixed">Mixed Table (TAG, LAG, Calling Station, Random)</option>
+              <option value="mixed">Mixed Table (TAG, LAG, Nit, Calling Station, Random)</option>
               <option value="universal_ppo">Universal PPO (if checkpoint available)</option>
               <option value="tag">All TAG (Tight-Aggressive)</option>
               <option value="lag">All LAG (Loose-Aggressive)</option>
+              <option value="nit">All Nit (Tight-Passive)</option>
               <option value="calling_station">All Calling Station</option>
               <option value="random">All RandomLegal</option>
               <option value="custom">Custom Lineup...</option>
             </select>
-            <input type="text" id="cfg-bot-custom" class="hidden" data-testid="cfg-bot-custom" placeholder="e.g. universal_ppo,tag,lag">
+            <input type="text" id="cfg-bot-custom" class="hidden" data-testid="cfg-bot-custom" placeholder="e.g. universal_ppo,tag,lag,nit">
           </label>
 
           <label class="form-field">

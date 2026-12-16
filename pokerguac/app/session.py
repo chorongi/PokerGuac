@@ -40,8 +40,8 @@ from pokerguac.envs.encoder import encode_obs_dict
 SessionMode = Literal["play", "spectator", "benchmark"]
 DeckStyle = Literal["2color", "4color"]
 
-HEURISTIC_BOT_IDS: tuple[str, ...] = ("random", "calling_station", "tag", "lag")
-DEFAULT_BOT_LINEUP: tuple[str, ...] = ("tag", "lag", "calling_station", "random")
+HEURISTIC_BOT_IDS: tuple[str, ...] = ("random", "calling_station", "nit", "tag", "lag")
+DEFAULT_BOT_LINEUP: tuple[str, ...] = ("tag", "lag", "nit", "calling_station", "random")
 ACTION_NAMES: tuple[str, ...] = tuple(act.name for act in PokerAction)
 
 _HAND_CATEGORY_LABELS: dict[HandCategory, str] = {
@@ -95,6 +95,13 @@ def list_available_bots(config: AppConfig) -> list[dict[str, Any]]:
             "description": "Passive check/call baseline.",
         },
         {
+            "id": "nit",
+            "name": "Nit (Tight-Passive)",
+            "kind": "heuristic",
+            "available": True,
+            "description": "Ultra-selective Tight-Passive heuristic.",
+        },
+        {
             "id": "tag",
             "name": "TAG",
             "kind": "heuristic",
@@ -145,7 +152,7 @@ def load_bot_policy(
     """Instantiate a heuristic or checkpoint-backed ``AgentPolicy`` for ``bot_type``."""
     raw = str(bot_type).strip()
     key = raw.lower()
-    if key in HEURISTIC_BOT_IDS:
+    if key in HEURISTIC_BOT_IDS or key == "tight_passive":
         return make_heuristic_agent(key)
 
     if key == "universal_ppo" or key.endswith(".pt"):
@@ -175,7 +182,7 @@ def load_bot_policy(
 
     raise ValueError(
         f"Unknown bot_type {bot_type!r}; expected one of "
-        "'random', 'calling_station', 'tag', 'lag', 'universal_ppo', or a '.pt' checkpoint"
+        "'random', 'calling_station', 'nit', 'tag', 'lag', 'universal_ppo', or a '.pt' checkpoint"
     )
 
 

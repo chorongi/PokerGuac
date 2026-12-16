@@ -663,20 +663,206 @@ class LooseAggressiveAgent(AgentPolicy):
         return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
 
 
+class NitAgent(AgentPolicy):
+    """Ultra-selective Tight-Passive (Nit) baseline: small VPIP/PFR, fit-or-fold postflop."""
+
+    def __init__(self, name: str = "Nit") -> None:
+        self._name = name
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def action_probs(self, obs_dict: Mapping[str, np.ndarray]) -> np.ndarray:
+        ctx = _decode_obs(obs_dict)
+        mask: np.ndarray = ctx["mask"]  # type: ignore[assignment]
+        street: int = ctx["street"]  # type: ignore[assignment]
+        strength: float = ctx["strength"]  # type: ignore[assignment]
+        total_pot_bb: float = ctx["total_pot_bb"]  # type: ignore[assignment]
+        cost_to_call_bb: float = ctx["cost_to_call_bb"]  # type: ignore[assignment]
+        pot_odds: float = ctx["pot_odds"]  # type: ignore[assignment]
+        is_btn: bool = ctx["is_btn"]  # type: ignore[assignment]
+        is_sb: bool = ctx["is_sb"]  # type: ignore[assignment]
+        is_bb: bool = ctx["is_bb"]  # type: ignore[assignment]
+        players_behind: int = ctx["players_behind"]  # type: ignore[assignment]
+        num_active: int = ctx["num_active"]  # type: ignore[assignment]
+        num_seated: int = ctx["num_seated"]  # type: ignore[assignment]
+        hero_street_bet_bb: float = ctx["hero_street_bet_bb"]  # type: ignore[assignment]
+        eff_stack_bb: float = ctx["effective_stack_bb"]  # type: ignore[assignment]
+
+        facing_bet = cost_to_call_bb > 1e-6
+
+        if street == 0:
+            # Ultra-selective Tight-Passive preflop thresholds (6-Max ~10% VPIP / ~6.5% PFR).
+            open_thresh = 0.405 + 0.013 * min(players_behind, 7)
+            limp_thresh = 0.289 + 0.011 * min(players_behind, 7)
+            if num_seated == 2:
+                open_thresh -= 0.035
+                limp_thresh -= 0.010
+            elif num_seated >= 7:
+                open_thresh += 0.015
+                limp_thresh += 0.012
+
+            in_steal_pos = is_btn or is_sb or players_behind <= 3
+            three_bet_thresh = 0.60 - (0.03 if in_steal_pos else 0.0)
+            if num_seated == 2:
+                three_bet_thresh -= 0.04
+
+            facing_raise = cost_to_call_bb > 1.05 or (
+                hero_street_bet_bb > 1.05 and facing_bet
+            )
+            facing_3bet = (
+                hero_street_bet_bb > 1.05 and facing_bet
+            ) or cost_to_call_bb > 4.5
+
+            if not facing_bet:
+                # BB facing limps: only iso-raise premiums, check everything else.
+                if strength >= open_thresh:
+                    return _distribute_over_preferred(
+                        mask,
+                        [
+                            (PokerAction.BET_75_POT, 0.70),
+                            (PokerAction.BET_POT, 0.30),
+                        ],
+                    )
+                return _distribute_over_preferred(mask, [(PokerAction.CHECK_CALL, 1.0)])
+
+            if not facing_raise:
+                # Raise true premiums, passively limp/complete medium pairs & suited broadways.
+                if strength >= open_thresh:
+                    return _distribute_over_preferred(
+                        mask,
+                        [
+                            (PokerAction.BET_75_POT, 0.70),
+                            (PokerAction.BET_POT, 0.30),
+                        ],
+                    )
+                if strength >= limp_thresh and pot_odds <= 0.40:
+                    return _distribute_over_preferred(
+                        mask, [(PokerAction.CHECK_CALL, 1.0)]
+                    )
+                return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
+
+            # Facing a 3-bet / 4-bet: fold marginal hands unless KK+/AA (or QQ vs small 3-bet).
+            if facing_3bet:
+                if strength >= 0.80:
+                    prefs: list[tuple[PokerAction, float]] = [
+                        (PokerAction.BET_POT, 0.60),
+                        (PokerAction.BET_75_POT, 0.40),
+                    ]
+                    if eff_stack_bb <= 35.0:
+                        prefs.append((PokerAction.ALL_IN, 0.35))
+                    return _distribute_over_preferred(mask, prefs)
+                if strength >= 0.71 and cost_to_call_bb <= 0.35 * max(eff_stack_bb, 1.0):
+                    return _distribute_over_preferred(
+                        mask, [(PokerAction.CHECK_CALL, 1.0)]
+                    )
+                return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
+
+            # Facing a single preflop open raise: 3-bet QQ+/AKs, cold-call tight range.
+            if strength >= three_bet_thresh:
+                prefs = [
+                    (PokerAction.BET_POT, 0.60),
+                    (PokerAction.BET_75_POT, 0.40),
+                ]
+                if eff_stack_bb <= 25.0 and strength >= 0.80:
+                    prefs.append((PokerAction.ALL_IN, 0.35))
+                return _distribute_over_preferred(mask, prefs)
+
+            pos_call_relax = 0.04 if is_bb else (0.02 if in_steal_pos else 0.0)
+            if num_seated == 2:
+                pos_call_relax += 0.04
+            adj_call = max(
+                0.38 - pos_call_relax,
+                0.55 * pot_odds + 0.24 - pos_call_relax,
+            )
+            if strength >= adj_call and cost_to_call_bb <= 0.25 * max(eff_stack_bb, 1.0):
+                return _distribute_over_preferred(mask, [(PokerAction.CHECK_CALL, 1.0)])
+            return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
+
+        # Postflop: risk-averse fit-or-fold, zero air bluffs, over-folds to large bets.
+        multiway_pen = 0.02 * max(0, num_active - 2)
+        if not facing_bet:
+            if strength >= 0.78 + multiway_pen:
+                return _distribute_over_preferred(
+                    mask,
+                    [
+                        (PokerAction.BET_75_POT, 0.55),
+                        (PokerAction.BET_33_POT, 0.35),
+                        (PokerAction.CHECK_CALL, 0.10),
+                    ],
+                )
+            if strength >= 0.64 + multiway_pen:
+                return _distribute_over_preferred(
+                    mask,
+                    [
+                        (PokerAction.BET_33_POT, 0.55),
+                        (PokerAction.BET_75_POT, 0.15),
+                        (PokerAction.CHECK_CALL, 0.30),
+                    ],
+                )
+            return _distribute_over_preferred(mask, [(PokerAction.CHECK_CALL, 1.0)])
+
+        # Facing a postflop bet/raise.
+        large_bet = (cost_to_call_bb >= 0.45 * max(total_pot_bb, 1e-6)) or (
+            pot_odds >= 0.24
+        )
+        if large_bet:
+            if strength >= 0.84 + multiway_pen:
+                prefs = [
+                    (PokerAction.BET_75_POT, 0.45),
+                    (PokerAction.BET_POT, 0.30),
+                    (PokerAction.CHECK_CALL, 0.25),
+                ]
+                if eff_stack_bb <= 20.0 or strength >= 0.90:
+                    prefs.append((PokerAction.ALL_IN, 0.20))
+                return _distribute_over_preferred(mask, prefs)
+            if strength >= 0.66 + multiway_pen:
+                return _distribute_over_preferred(mask, [(PokerAction.CHECK_CALL, 1.0)])
+            return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
+
+        # Small postflop bet: call with top pair+, raise only top-of-range.
+        if strength >= 0.84 + multiway_pen:
+            return _distribute_over_preferred(
+                mask,
+                [
+                    (PokerAction.BET_75_POT, 0.45),
+                    (PokerAction.BET_33_POT, 0.35),
+                    (PokerAction.CHECK_CALL, 0.20),
+                ],
+            )
+        if strength >= 0.47 + multiway_pen:
+            return _distribute_over_preferred(mask, [(PokerAction.CHECK_CALL, 1.0)])
+        return _distribute_over_preferred(mask, [(PokerAction.FOLD, 1.0)])
+
+
+ALL_HEURISTIC_KINDS: tuple[str, ...] = (
+    "random",
+    "calling_station",
+    "nit",
+    "tag",
+    "lag",
+)
+
+HEURISTIC_REGISTRY: dict[str, type[AgentPolicy]] = {
+    "random": RandomLegalAgent,
+    "calling_station": CallingStationAgent,
+    "nit": NitAgent,
+    "tight_passive": NitAgent,
+    "tag": TightAggressiveAgent,
+    "lag": LooseAggressiveAgent,
+}
+
+
 def make_heuristic_agent(kind: str) -> AgentPolicy:
-    """Instantiate a heuristic agent by name: 'random', 'calling_station', 'tag', or 'lag'."""
+    """Instantiate a heuristic agent by name: 'random', 'calling_station', 'nit', 'tag', or 'lag'."""
     key = kind.strip().lower()
-    if key == "random":
-        return RandomLegalAgent()
-    if key == "calling_station":
-        return CallingStationAgent()
-    if key == "tag":
-        return TightAggressiveAgent()
-    if key == "lag":
-        return LooseAggressiveAgent()
+    agent_cls = HEURISTIC_REGISTRY.get(key)
+    if agent_cls is not None:
+        return agent_cls()
     raise ValueError(
         f"Unknown heuristic agent kind {kind!r}; expected one of "
-        "'random', 'calling_station', 'tag', 'lag'"
+        "'random', 'calling_station', 'nit', 'tight_passive', 'tag', 'lag'"
     )
 
 
@@ -685,7 +871,10 @@ __all__ = [
     "postflop_hand_strength",
     "RandomLegalAgent",
     "CallingStationAgent",
+    "NitAgent",
     "TightAggressiveAgent",
     "LooseAggressiveAgent",
+    "ALL_HEURISTIC_KINDS",
+    "HEURISTIC_REGISTRY",
     "make_heuristic_agent",
 ]

@@ -1027,14 +1027,14 @@
   function resolveBotLineupFromModal() {
     const preset = dom.cfgBotPreset.value;
     if (preset === "mixed") {
-      return ["tag", "lag", "calling_station", "random"];
+      return ["tag", "lag", "nit", "calling_station", "random"];
     }
     if (preset === "custom") {
       const parts = dom.cfgBotCustom.value
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-      return parts.length > 0 ? parts : ["tag", "lag"];
+      return parts.length > 0 ? parts : ["tag", "lag", "nit"];
     }
     return [preset];
   }
@@ -1057,9 +1057,9 @@
   function defaultBotsForAutoCreate() {
     const ppo = state.availableBots.find((b) => b.id === "universal_ppo");
     if (ppo && ppo.available) {
-      return ["universal_ppo", "tag", "lag", "calling_station"];
+      return ["universal_ppo", "tag", "lag", "nit", "calling_station"];
     }
-    return ["tag", "lag", "calling_station", "random"];
+    return ["tag", "lag", "nit", "calling_station", "random"];
   }
 
   function bindEvents() {

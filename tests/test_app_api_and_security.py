@@ -925,3 +925,133 @@ def test_universal_ppo_saved_checkpoint_end_to_end_play_and_spectator_hud(
         assert steps < 30
 
     assert saw_ppo_hud is True
+
+
+def test_api_bots_includes_nit_and_sessions_execute_cleanly(tmp_path: Path) -> None:
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="nit-api-admin")
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    bots_resp = client.get("/api/bots")
+    assert bots_resp.status_code == 200
+    bots_by_id = {b["id"]: b for b in bots_resp.json()["bots"]}
+    assert "nit" in bots_by_id
+    assert bots_by_id["nit"]["available"] is True
+    assert bots_by_id["nit"]["kind"] == "heuristic"
+    assert "Nit" in bots_by_id["nit"]["name"]
+
+    index_html = client.get("/").text
+    assert 'value="nit"' in index_html
+
+    # Play mode with "nit" across 2 hands
+    play_create = client.post(
+        "/api/sessions",
+        json={
+            "mode": "play",
+            "num_players": 2,
+            "human_seat": 0,
+            "bot_types": ["nit"],
+            "starting_stack": 10_000,
+            "sb": 50,
+            "bb": 100,
+            "seed": 404,
+        },
+    )
+    assert play_create.status_code == 200
+    play_data = play_create.json()
+    play_sid = play_data["session_id"]
+    play_tok = play_data["seat_token"]
+    play_state = play_data["state"]
+
+    for hand_num in (1, 2):
+        if hand_num > 1:
+            nh = client.post(
+                f"/api/sessions/{play_sid}/next_hand",
+                headers={"X-Seat-Token": play_tok},
+            )
+            assert nh.status_code == 200
+            play_state = nh.json()["state"]
+        assert play_state["hand_number"] == hand_num
+
+        steps = 0
+        while play_state["hand_in_progress"]:
+            act_resp = client.post(
+                f"/api/sessions/{play_sid}/action",
+                headers={"X-Seat-Token": play_tok},
+                json={"discrete_action": int(PokerAction.CHECK_CALL)},
+            )
+            assert act_resp.status_code == 200
+            play_state = act_resp.json()["state"]
+            steps += 1
+            assert steps < 30
+        assert play_state["hand_over"] is True
+        assert sum(s["stack"] for s in play_state["seats"] if s["occupied"]) == 20_000
+
+    # Spectator mode with "nit" and "tag"
+    spec_create = client.post(
+        "/api/sessions",
+        json={
+            "mode": "spectator",
+            "num_players": 2,
+            "bot_types": ["nit", "tag"],
+            "starting_stack": 10_000,
+            "seed": 505,
+        },
+    )
+    assert spec_create.status_code == 200
+    spec_data = spec_create.json()
+    spec_sid = spec_data["session_id"]
+    spec_tok = spec_data["seat_token"]
+    spec_state = spec_data["state"]
+
+    saw_nit_hud = False
+    steps = 0
+    while spec_state["hand_in_progress"]:
+        step_resp = client.post(
+            f"/api/sessions/{spec_sid}/step",
+            headers={"X-Seat-Token": spec_tok},
+        )
+        assert step_resp.status_code == 200
+        body = step_resp.json()
+        hud = body["hud"]
+        assert hud is not None
+        assert pytest.approx(sum(hud["action_probs"]), abs=1e-4) == 1.0
+        if hud["bot_type"] == "nit":
+            assert hud["policy_name"] == "Nit"
+            saw_nit_hud = True
+        spec_state = body["state"]
+        steps += 1
+        assert steps < 30
+    assert spec_state["hand_over"] is True
+    assert saw_nit_hud is True
+
+    # Benchmark mode with "nit"
+    bench_create = client.post(
+        "/api/sessions",
+        json={
+            "mode": "benchmark",
+            "num_players": 2,
+            "human_seat": 0,
+            "bot_types": ["nit"],
+            "starting_stack": 10_000,
+            "seed": 606,
+        },
+    )
+    assert bench_create.status_code == 200
+    bench_data = bench_create.json()
+    bench_sid = bench_data["session_id"]
+    bench_tok = bench_data["seat_token"]
+    bench_state = bench_data["state"]
+    steps = 0
+    while bench_state["hand_in_progress"]:
+        act_resp = client.post(
+            f"/api/sessions/{bench_sid}/action",
+            headers={"X-Seat-Token": bench_tok},
+            json={"discrete_action": int(PokerAction.CHECK_CALL)},
+        )
+        assert act_resp.status_code == 200
+        bench_state = act_resp.json()["state"]
+        steps += 1
+        assert steps < 30
+    assert bench_state["hand_over"] is True
+

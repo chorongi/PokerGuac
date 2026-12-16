@@ -9,8 +9,11 @@ except ImportError:
 
 from pokerguac.agents.base import AgentPolicy, sanitize_action_probs
 from pokerguac.agents.heuristics import (
+    ALL_HEURISTIC_KINDS,
     CallingStationAgent,
+    HEURISTIC_REGISTRY,
     LooseAggressiveAgent,
+    NitAgent,
     RandomLegalAgent,
     TightAggressiveAgent,
     make_heuristic_agent,
@@ -52,8 +55,11 @@ __all__ = [
     "postflop_hand_strength",
     "RandomLegalAgent",
     "CallingStationAgent",
+    "NitAgent",
     "TightAggressiveAgent",
     "LooseAggressiveAgent",
+    "ALL_HEURISTIC_KINDS",
+    "HEURISTIC_REGISTRY",
     "make_heuristic_agent",
     "MASK_FILL_VALUE",
     "ResidualMLPBlock",
