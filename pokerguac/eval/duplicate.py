@@ -5,13 +5,16 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import time
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pokerguac.agents.base import AgentPolicy
 from pokerguac.core.engine import PokerEngine
 from pokerguac.core.state import MAX_SEATS, MIN_SEATS
 from pokerguac.envs.encoder import encode_obs_dict
+
+if TYPE_CHECKING:
+    from pokerguac.agents.base import AgentPolicy
 
 
 @dataclass(frozen=True)

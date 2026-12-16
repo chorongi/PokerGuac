@@ -1049,6 +1049,12 @@
         ppoOpt.textContent = "Universal PPO (checkpoint missing)";
         ppoOpt.disabled = true;
       }
+      const deepCfrOpt = dom.cfgBotPreset.querySelector('option[value="deep_cfr"]');
+      const deepCfrInfo = state.availableBots.find((b) => b.id === "deep_cfr");
+      if (deepCfrOpt && deepCfrInfo && !deepCfrInfo.available) {
+        deepCfrOpt.textContent = "Deep CFR (Neural GTO — checkpoint missing)";
+        deepCfrOpt.disabled = true;
+      }
     } catch (_err) {
       state.availableBots = [];
     }

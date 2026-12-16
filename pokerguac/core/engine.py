@@ -111,6 +111,77 @@ class PokerEngine:
         """True once at least one hand has started and the current hand has terminated."""
         return self.hand_number > 0 and not self.hand_in_progress
 
+    def clone(self) -> PokerEngine:
+        """Return an independent deep copy of this engine state for tree search and MCCFR."""
+        cloned = PokerEngine.__new__(PokerEngine)
+        cloned.max_seats = int(self.max_seats)
+        cloned.sb = int(self.sb)
+        cloned.bb = int(self.bb)
+        cloned.ante = int(self.ante)
+        cloned._clockwise_from = tuple(tuple(row) for row in self._clockwise_from)
+        cloned.seats = [
+            SeatState(
+                seat_idx=int(s.seat_idx),
+                player_id=s.player_id,
+                occupied=bool(s.occupied),
+                stack=int(s.stack),
+                initial_hand_stack=int(s.initial_hand_stack),
+                in_hand=bool(s.in_hand),
+                folded=bool(s.folded),
+                all_in=bool(s.all_in),
+                street_bet=int(s.street_bet),
+                total_committed=int(s.total_committed),
+                hole_cards=(int(s.hole_cards[0]), int(s.hole_cards[1]))
+                if s.hole_cards is not None
+                else None,
+            )
+            for s in self.seats
+        ]
+        cloned._deck = self._deck.clone()
+
+        cloned.hand_in_progress = bool(self.hand_in_progress)
+        cloned.hand_number = int(self.hand_number)
+        cloned.street = Street(int(self.street))
+        cloned.board = [int(c) for c in self.board]
+        cloned.button_seat = int(self.button_seat) if self.button_seat is not None else None
+        cloned.sb_seat = int(self.sb_seat) if self.sb_seat is not None else None
+        cloned.bb_seat = int(self.bb_seat) if self.bb_seat is not None else None
+        cloned.actor_seat = int(self.actor_seat) if self.actor_seat is not None else None
+
+        cloned.current_street_bet = int(self.current_street_bet)
+        cloned.last_full_raise_increment = int(self.last_full_raise_increment)
+        cloned.full_raise_count = int(self.full_raise_count)
+        cloned.last_acted_full_raise_count = {
+            int(k): int(v) for k, v in self.last_acted_full_raise_count.items()
+        }
+        cloned.pending_to_act = {int(s_idx) for s_idx in self.pending_to_act}
+        cloned.action_history = [
+            ActionRecord(
+                seat=int(r.seat),
+                street=Street(int(r.street)),
+                kind=str(r.kind),
+                chip_delta=int(r.chip_delta),
+                street_total=int(r.street_total),
+                pot_after=int(r.pot_after),
+                discrete_action=r.discrete_action,
+            )
+            for r in self.action_history
+        ]
+
+        cloned._total_pot = int(self._total_pot)
+        cloned.side_pots = [
+            SidePot(
+                amount=int(p.amount),
+                eligible_seats=tuple(int(e) for e in p.eligible_seats),
+            )
+            for p in self.side_pots
+        ]
+        cloned.payouts = {int(k): int(v) for k, v in self.payouts.items()}
+        cloned.hand_scores = {int(k): int(v) for k, v in self.hand_scores.items()}
+        cloned.net_chips = {int(k): int(v) for k, v in self.net_chips.items()}
+        cloned.rewards_bb = {int(k): float(v) for k, v in self.rewards_bb.items()}
+        return cloned
+
     def _validate_seat_idx(self, seat_idx: int) -> int:
         idx = _validate_int(seat_idx, "seat_idx")
         if not (0 <= idx < self.max_seats):

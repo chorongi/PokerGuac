@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+import copy
 from enum import IntEnum
 from itertools import combinations
 
@@ -179,6 +180,20 @@ class Deck:
     def cards(self) -> tuple[int, ...]:
         """Full 52-card shuffled sequence for the current deal."""
         return tuple(self._cards)
+
+    def clone(self) -> Deck:
+        """Return an independent deep copy of this deck (card order, cursor, and RNG state)."""
+        cloned = Deck.__new__(Deck)
+        bg = self._rng.bit_generator
+        try:
+            new_bg = type(bg)()
+            new_bg.state = bg.state
+            cloned._rng = np.random.Generator(new_bg)
+        except Exception:
+            cloned._rng = copy.deepcopy(self._rng)
+        cloned._cards = self._cards.copy()
+        cloned._pos = int(self._pos)
+        return cloned
 
     def __len__(self) -> int:
         return NUM_CARDS - self._pos

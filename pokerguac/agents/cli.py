@@ -1,4 +1,4 @@
-"""Command-line entrypoints for Masked PPO training (pokerguac-train) and Duplicate-Deal eval (pokerguac-eval)."""
+"""Command-line entrypoints for Masked PPO / Deep CFR / Tabular CFR training and eval."""
 
 from __future__ import annotations
 
@@ -16,10 +16,19 @@ import time
 from typing import Any
 
 import lightning as L
+import numpy as np
 import torch
 
 from pokerguac.agents.base import AgentPolicy
+from pokerguac.agents.cfr_tabular import (
+    TabularDCFRSolver,
+    TabularLeducCFRAgent,
+    compute_leduc_exploitability,
+)
+from pokerguac.agents.deep_cfr import DeepCFRTrainer
+from pokerguac.agents.equity import EquityPotOddsAgent
 from pokerguac.agents.heuristics import make_heuristic_agent
+from pokerguac.agents.llm_agent import SymbolicLLMAgent
 from pokerguac.agents.network import NeuralPolicyAgent
 from pokerguac.agents.ppo_lightning import (
     LeducPassiveAgent,
@@ -36,6 +45,27 @@ from pokerguac.agents.registry import (
     upload_checkpoint_to_comet,
 )
 from pokerguac.eval.duplicate import DuplicateEvalResult, evaluate_duplicate_deal
+
+DEFAULT_DEEP_CFR_CHECKPOINT_NAME: str = "deep_cfr.pt"
+
+
+def _resolve_torch_device(device_str: str) -> str:
+    key = device_str.strip().lower()
+    if key == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if key == "cpu":
+        return "cpu"
+    if key in ("cuda", "gpu"):
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"Requested --device {device_str!r}, but CUDA is not available")
+        return "cuda"
+    if key.startswith("cuda:"):
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"Requested --device {device_str!r}, but CUDA is not available")
+        return key
+    raise ValueError(
+        f"Unsupported --device {device_str!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:N'"
+    )
 
 
 def _resolve_trainer_device(device_str: str) -> tuple[str, int | list[int]]:
@@ -68,7 +98,13 @@ def _parse_int_list(raw: str) -> tuple[int, ...]:
 def _build_train_parser(prog: str = "pokerguac-train") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
-        description="Train PokerGuac Universal Multi-Table NLHE or Leduc Masked PPO policy.",
+        description="Train PokerGuac Universal Multi-Table NLHE or Leduc policies (PPO, Deep CFR, Tabular CFR).",
+    )
+    parser.add_argument(
+        "--algo",
+        choices=("ppo", "deep_cfr", "tabular_cfr"),
+        default="ppo",
+        help="Training algorithm ('ppo', 'deep_cfr', or 'tabular_cfr' for Leduc).",
     )
     parser.add_argument(
         "--game",
@@ -80,7 +116,7 @@ def _build_train_parser(prog: str = "pokerguac-train") -> argparse.ArgumentParse
         "--iterations",
         type=int,
         default=50,
-        help="Number of PPO rollout-and-update iterations (Lightning epochs).",
+        help="Number of training iterations (PPO epochs, Deep CFR outer iters, or Tabular CFR iters).",
     )
     parser.add_argument(
         "--num-envs",
@@ -95,10 +131,34 @@ def _build_train_parser(prog: str = "pokerguac-train") -> argparse.ArgumentParse
         help="On-policy transitions collected per PPO iteration.",
     )
     parser.add_argument(
+        "--traversals-per-iter",
+        type=int,
+        default=300,
+        help="External-sampling MCCFR traversals per Deep CFR iteration.",
+    )
+    parser.add_argument(
+        "--advantage-steps",
+        type=int,
+        default=None,
+        help="Gradient steps per AdvantageNetwork fit in Deep CFR.",
+    )
+    parser.add_argument(
+        "--strategy-steps",
+        type=int,
+        default=None,
+        help="Gradient steps for final Strategy Network distillation in Deep CFR.",
+    )
+    parser.add_argument(
+        "--buffer-size",
+        type=int,
+        default=200_000,
+        help="Reservoir buffer capacity for Deep CFR Advantage and Strategy buffers.",
+    )
+    parser.add_argument(
         "--minibatch-size",
         type=int,
         default=256,
-        help="PPO SGD minibatch size.",
+        help="SGD minibatch size.",
     )
     parser.add_argument(
         "--update-epochs",
@@ -110,31 +170,31 @@ def _build_train_parser(prog: str = "pokerguac-train") -> argparse.ArgumentParse
         "--lr",
         type=float,
         default=None,
-        help="Adam learning rate (defaults to 3e-4 for nlhe, 1.5e-3 for leduc).",
+        help="Adam learning rate (defaults to algorithm/game defaults).",
     )
     parser.add_argument(
         "--hidden-dim",
         type=int,
         default=None,
-        help="Residual MLP hidden width (defaults to 256 for nlhe, 128 for leduc).",
+        help="Residual MLP hidden width (defaults to algorithm/game defaults).",
     )
     parser.add_argument(
         "--num-blocks",
         type=int,
         default=None,
-        help="Number of ResidualMLPBlock layers (defaults to 3 for nlhe, 2 for leduc).",
+        help="Number of ResidualMLPBlock layers (defaults to algorithm/game defaults).",
     )
     parser.add_argument(
         "--table-formats",
         type=str,
         default="2,3,6,9",
-        help="Comma-separated NLHE seat counts for multi-table league training.",
+        help="Comma-separated NLHE seat counts for multi-table training.",
     )
     parser.add_argument(
         "--ctde",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Enable 684-dim centralized CTDE critic during NLHE training.",
+        help="Enable 684-dim centralized CTDE critic during NLHE PPO training.",
     )
     parser.add_argument(
         "--snapshot-interval",
@@ -187,8 +247,12 @@ def _build_train_parser(prog: str = "pokerguac-train") -> argparse.ArgumentParse
     parser.add_argument(
         "--output",
         type=str,
-        default=f"checkpoints/{DEFAULT_CHECKPOINT_NAME}",
-        help="Destination path for saved policy checkpoint.",
+        default=None,
+        help=(
+            "Destination path for saved checkpoint "
+            f"(defaults to checkpoints/{DEFAULT_CHECKPOINT_NAME} for PPO or "
+            f"checkpoints/{DEFAULT_DEEP_CFR_CHECKPOINT_NAME} for Deep CFR)."
+        ),
     )
     parser.add_argument(
         "--seed",
@@ -202,26 +266,44 @@ def _build_train_parser(prog: str = "pokerguac-train") -> argparse.ArgumentParse
 def _build_eval_parser(prog: str = "pokerguac-eval") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
-        description="Run N-seat rotational Duplicate-Deal benchmark evaluation.",
+        description="Run N-seat rotational Duplicate-Deal benchmark or Leduc exploitability eval.",
     )
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default=DEFAULT_CHECKPOINT_NAME,
-        help="Checkpoint path or registry filename (used when --agent is 'ppo').",
+        default=None,
+        help=(
+            "Checkpoint path or registry filename (defaults to universal_ppo.pt for 'ppo', "
+            "deep_cfr.pt for 'deep_cfr')."
+        ),
     )
     parser.add_argument(
         "--agent",
         type=str,
         default="ppo",
-        choices=("ppo", "nit", "tight_passive", "tag", "lag", "calling_station", "random"),
+        choices=(
+            "ppo",
+            "deep_cfr",
+            "equity",
+            "symbolic_llm",
+            "tabular_cfr",
+            "nit",
+            "tight_passive",
+            "tag",
+            "lag",
+            "calling_station",
+            "random",
+        ),
         help="Candidate policy type to benchmark.",
     )
     parser.add_argument(
         "--opponents",
         type=str,
-        default="random,calling_station,nit,tag,lag",
-        help="Comma-separated baseline opponent kinds to test against.",
+        default=None,
+        help=(
+            "Comma-separated NLHE baseline opponent kinds to test against "
+            "(defaults to 'random,calling_station,nit,tag,lag' for NLHE evals)."
+        ),
     )
     parser.add_argument(
         "--num-players",
@@ -234,6 +316,12 @@ def _build_eval_parser(prog: str = "pokerguac-eval") -> argparse.ArgumentParser:
         type=int,
         default=100,
         help="Number of rotational Duplicate-Deal decks per matchup.",
+    )
+    parser.add_argument(
+        "--leduc-exploitability",
+        action="store_true",
+        default=False,
+        help="Compute exact Leduc Hold'em NashConv and Best-Response exploitability.",
     )
     parser.add_argument(
         "--device",
@@ -289,6 +377,63 @@ def format_duplicate_report_table(
     return "\n".join(lines)
 
 
+def _train_deep_cfr(args: argparse.Namespace, out_path: Path) -> int:
+    torch_device = _resolve_torch_device(args.device)
+    table_formats = _parse_int_list(args.table_formats)
+    trainer = DeepCFRTrainer(
+        game=args.game,
+        hidden_dim=args.hidden_dim,
+        num_blocks=args.num_blocks,
+        reservoir_capacity=args.buffer_size,
+        traversals_per_iter=args.traversals_per_iter,
+        advantage_train_steps=args.advantage_steps,
+        strategy_train_steps=args.strategy_steps,
+        batch_size=args.minibatch_size,
+        lr=args.lr,
+        table_sizes=table_formats,
+        device=torch_device,
+        seed=args.seed,
+    )
+    t_start = time.perf_counter()
+    policy_name = "DeepCFR" if args.game == "nlhe" else "LeducDeepCFR"
+    policy = trainer.train(num_iterations=args.iterations, name=policy_name)
+    elapsed_sec = max(time.perf_counter() - t_start, 1e-6)
+    saved_path = trainer.save_checkpoint(
+        out_path,
+        metadata={"elapsed_sec": round(elapsed_sec, 2)},
+    )
+    print(
+        f"Deep CFR summary: {trainer.total_traversals:,} traversals across {args.iterations} "
+        f"iterations in {elapsed_sec:.2f}s (strategy_loss={trainer.last_strategy_loss:.4f})"
+    )
+    if args.game == "leduc":
+        exp_res = compute_leduc_exploitability(policy)
+        print(
+            f"Leduc Exploitability ({policy.name}): NashConv={exp_res.nash_conv:.6f} | "
+            f"exploitability={exp_res.exploitability:.6f}"
+        )
+    print(f"Saved trained {args.game.upper()} Deep CFR checkpoint to {saved_path}")
+    return 0
+
+
+def _train_tabular_cfr(args: argparse.Namespace, out_path: Path) -> int:
+    if args.game != "leduc":
+        raise ValueError("--algo tabular_cfr is only supported with --game leduc")
+    t_start = time.perf_counter()
+    solver = TabularDCFRSolver()
+    table = solver.solve(num_iterations=args.iterations)
+    elapsed_sec = max(time.perf_counter() - t_start, 1e-6)
+    exp_res = solver.exploitability()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(out_path, **table)
+    print(
+        f"Tabular DCFR summary: {args.iterations} iterations in {elapsed_sec:.2f}s | "
+        f"NashConv={exp_res.nash_conv:.6f} | exploitability={exp_res.exploitability:.6f}"
+    )
+    print(f"Saved Leduc Tabular CFR strategy table to {out_path}")
+    return 0
+
+
 def train_main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``pokerguac-train``."""
     args_list = list(sys.argv[1:] if argv is None else argv)
@@ -296,6 +441,21 @@ def train_main(argv: Sequence[str] | None = None) -> int:
         args_list = args_list[1:]
 
     args = _build_train_parser().parse_args(args_list)
+
+    if args.output is not None:
+        out_path = Path(args.output)
+    elif args.algo == "deep_cfr":
+        out_path = Path(f"checkpoints/{DEFAULT_DEEP_CFR_CHECKPOINT_NAME}")
+    elif args.algo == "tabular_cfr":
+        out_path = Path("checkpoints/tabular_cfr_leduc.npz")
+    else:
+        out_path = Path(f"checkpoints/{DEFAULT_CHECKPOINT_NAME}")
+
+    if args.algo == "deep_cfr":
+        return _train_deep_cfr(args, out_path)
+    if args.algo == "tabular_cfr":
+        return _train_tabular_cfr(args, out_path)
+
     accelerator, devices = _resolve_trainer_device(args.device)
     if accelerator == "gpu":
         torch.set_float32_matmul_precision("high")
@@ -348,7 +508,6 @@ def train_main(argv: Sequence[str] | None = None) -> int:
     total_transitions = int(args.iterations) * int(args.steps_per_iter)
     steps_per_sec = total_transitions / elapsed_sec
 
-    out_path = Path(args.output)
     policy_name = "UniversalPPO" if args.game == "nlhe" else "LeducPPO"
     policy = module.export_policy(device="cpu", name=policy_name)
     saved_path = policy.save_checkpoint(
@@ -407,20 +566,55 @@ def train_main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-def _load_eval_candidate(args: argparse.Namespace) -> AgentPolicy:
-    if args.agent != "ppo":
-        return make_heuristic_agent(args.agent)
-
-    ckpt_arg = Path(args.checkpoint)
+def _load_checkpoint_policy(
+    ckpt_name: str,
+    *,
+    device: str,
+    project: str,
+    allow_remote: bool,
+) -> NeuralPolicyAgent:
+    ckpt_arg = Path(ckpt_name)
     if ckpt_arg.is_file():
-        return NeuralPolicyAgent.load_checkpoint(ckpt_arg, map_location=args.device)
-
-    registry = CheckpointRegistry(comet_project=args.project)
+        return NeuralPolicyAgent.load_checkpoint(ckpt_arg, map_location=device)
+    registry = CheckpointRegistry(comet_project=project)
     return registry.load_policy(
-        name=args.checkpoint,
-        device=args.device,
-        allow_remote=args.allow_remote,
+        name=ckpt_name,
+        device=device,
+        allow_remote=allow_remote,
     )
+
+
+def _resolve_eval_agent(kind: str, args: argparse.Namespace) -> AgentPolicy:
+    key = kind.strip().lower()
+    if key == "ppo":
+        ckpt_name = args.checkpoint if args.checkpoint is not None else DEFAULT_CHECKPOINT_NAME
+        return _load_checkpoint_policy(
+            ckpt_name,
+            device=args.device,
+            project=args.project,
+            allow_remote=args.allow_remote,
+        )
+    if key == "deep_cfr":
+        ckpt_name = (
+            args.checkpoint
+            if args.checkpoint is not None
+            else DEFAULT_DEEP_CFR_CHECKPOINT_NAME
+        )
+        return _load_checkpoint_policy(
+            ckpt_name,
+            device=args.device,
+            project=args.project,
+            allow_remote=args.allow_remote,
+        )
+    if key == "equity":
+        return EquityPotOddsAgent()
+    if key == "symbolic_llm":
+        return SymbolicLLMAgent()
+    if key == "tabular_cfr":
+        solver = TabularDCFRSolver()
+        solver.solve(num_iterations=max(200, int(args.num_deals)))
+        return solver.to_agent()
+    return make_heuristic_agent(key)
 
 
 def eval_main(argv: Sequence[str] | None = None) -> int:
@@ -430,10 +624,31 @@ def eval_main(argv: Sequence[str] | None = None) -> int:
         args_list = args_list[1:]
 
     args = _build_eval_parser().parse_args(args_list)
-    candidate = _load_eval_candidate(args)
+    candidate = _resolve_eval_agent(args.agent, args)
 
-    # Detect Leduc checkpoint automatically if obs_dim == 39 / action_dim == 3.
-    if isinstance(candidate, NeuralPolicyAgent) and candidate.action_dim == 3:
+    if args.leduc_exploitability:
+        exp_res = compute_leduc_exploitability(candidate)
+        print(
+            f"Leduc Exploitability ({candidate.name}): "
+            f"NashConv={exp_res.nash_conv:.6f} | "
+            f"exploitability={exp_res.exploitability:.6f} | "
+            f"BR_P0={exp_res.br_p0:.6f} | BR_P1={exp_res.br_p1:.6f} | "
+            f"P0_EV={exp_res.p0_ev:+.6f}"
+        )
+        return 0
+
+    # Route 3-action Leduc policies (TabularLeducCFRAgent or Leduc NeuralPolicyAgent)
+    # to the Leduc duplicate evaluation path.
+    is_leduc_candidate = isinstance(candidate, TabularLeducCFRAgent) or (
+        isinstance(candidate, NeuralPolicyAgent) and candidate.action_dim == 3
+    )
+    if is_leduc_candidate:
+        if args.opponents is not None:
+            raise ValueError(
+                f"Agent {candidate.name!r} is a 3-action Leduc Hold'em policy and cannot be "
+                f"evaluated against NLHE-only --opponents={args.opponents!r}; omit --opponents "
+                "or pass --leduc-exploitability."
+            )
         vs_rand = 100.0 * evaluate_leduc_duplicate(
             candidate,
             LeducRandomLegalAgent(),
@@ -456,12 +671,27 @@ def eval_main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     player_counts = _parse_int_list(args.num_players)
-    opp_kinds = [k.strip() for k in args.opponents.split(",") if k.strip()]
+    opponents_raw = (
+        args.opponents
+        if args.opponents is not None
+        else "random,calling_station,nit,tag,lag"
+    )
+    opp_kinds = [k.strip() for k in opponents_raw.split(",") if k.strip()]
 
     report_rows: list[tuple[str, DuplicateEvalResult]] = []
     for n_players in player_counts:
         for opp_kind in opp_kinds:
-            opponents = [make_heuristic_agent(opp_kind) for _ in range(n_players - 1)]
+            opponents = [
+                _resolve_eval_agent(opp_kind, args) for _ in range(n_players - 1)
+            ]
+            if isinstance(opponents[0], TabularLeducCFRAgent) or (
+                isinstance(opponents[0], NeuralPolicyAgent)
+                and opponents[0].action_dim == 3
+            ):
+                raise ValueError(
+                    f"Opponent {opp_kind!r} is a 3-action Leduc policy and cannot be paired "
+                    "with an NLHE candidate"
+                )
             opp_label = opponents[0].name
             res = evaluate_duplicate_deal(
                 candidate=candidate,

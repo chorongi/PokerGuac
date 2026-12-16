@@ -1,4 +1,4 @@
-"""Heuristic baselines, PyTorch Masked Actor-Critic, PyTorch Lightning + Comet PPO, and checkpoint registry."""
+"""Heuristic baselines, Monte Carlo equity, CFR, Deep CFR, Symbolic LLM, PPO, and checkpoint registry."""
 
 from __future__ import annotations
 
@@ -8,6 +8,27 @@ except ImportError:
     comet_ml = None  # type: ignore[assignment]
 
 from pokerguac.agents.base import AgentPolicy, sanitize_action_probs
+from pokerguac.agents.cfr_tabular import (
+    LeducExploitabilityResult,
+    LeducPolicyFn,
+    TabularCFRPlusSolver,
+    TabularDCFRSolver,
+    TabularLeducCFRAgent,
+    agent_to_leduc_policy_fn,
+    compute_leduc_exploitability,
+    decode_leduc_obs_to_info_state,
+    sanitize_leduc_action_probs,
+)
+from pokerguac.agents.deep_cfr import (
+    AdvantageNetwork,
+    DeepCFRIterationMetrics,
+    DeepCFRTrainer,
+    ReservoirBuffer,
+    distill_strategy_network,
+    regret_matching,
+    train_advantage_network,
+)
+from pokerguac.agents.equity import EquityPotOddsAgent, estimate_showdown_equity
 from pokerguac.agents.heuristics import (
     ALL_HEURISTIC_KINDS,
     CallingStationAgent,
@@ -19,6 +40,17 @@ from pokerguac.agents.heuristics import (
     make_heuristic_agent,
     postflop_hand_strength,
     preflop_hand_strength,
+)
+from pokerguac.agents.llm_agent import (
+    AnthropicMessagesBackend,
+    DEFAULT_SYSTEM_PROMPT,
+    LLMBackend,
+    OfflineHeuristicLLMBackend,
+    OpenAICompatibleBackend,
+    SymbolicLLMAgent,
+    SymbolicLLMStats,
+    format_symbolic_poker_prompt,
+    parse_symbolic_llm_action,
 )
 from pokerguac.agents.network import (
     MASK_FILL_VALUE,
@@ -82,4 +114,31 @@ __all__ = [
     "PPORolloutIterableDataset",
     "PokerPPOLightningModule",
     "build_comet_logger",
+    "estimate_showdown_equity",
+    "EquityPotOddsAgent",
+    "LeducPolicyFn",
+    "LeducExploitabilityResult",
+    "sanitize_leduc_action_probs",
+    "decode_leduc_obs_to_info_state",
+    "agent_to_leduc_policy_fn",
+    "compute_leduc_exploitability",
+    "TabularDCFRSolver",
+    "TabularCFRPlusSolver",
+    "TabularLeducCFRAgent",
+    "ReservoirBuffer",
+    "regret_matching",
+    "AdvantageNetwork",
+    "train_advantage_network",
+    "distill_strategy_network",
+    "DeepCFRIterationMetrics",
+    "DeepCFRTrainer",
+    "DEFAULT_SYSTEM_PROMPT",
+    "SymbolicLLMStats",
+    "LLMBackend",
+    "AnthropicMessagesBackend",
+    "OpenAICompatibleBackend",
+    "OfflineHeuristicLLMBackend",
+    "SymbolicLLMAgent",
+    "format_symbolic_poker_prompt",
+    "parse_symbolic_llm_action",
 ]

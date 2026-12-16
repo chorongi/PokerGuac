@@ -4,12 +4,13 @@ Modular **2–9 Player No-Limit Texas Hold'em (NLHE)** Multi-Agent Reinforcement
 
 - **Implementation Plan:** [`PLAN.md`](./PLAN.md)
 - **Architecture & System Design Decisions:** [`DECISIONS.md`](./DECISIONS.md)
+- **Agents, Algorithms & Math Reference:** [`pokerguac/agents/README.md`](./pokerguac/agents/README.md)
 
 ## Package Architecture
 
 - `pokerguac.core` — Zero-GUI, exact-integer NLHE state machine (`2–9` seats: Heads-Up, 6-Max, 9-Max), self-contained 7-card lookup hand evaluator (`cards.py`), multi-way side-pot solver (`pots.py`), discrete 6-action RL bet buckets + exact `RawAction` chip raises, and hand-boundary tournament hooks (`engine.py`, `state.py`).
 - `pokerguac.envs` — Standardized PettingZoo `AECEnv` (`aec_env.py`) and `Gymnasium` (`gym_env.py`) environments using the universal `268`-dim 9-seat ego-centric POMDP observation tensor and dynamic boolean `action_mask` (`encoder.py`), plus Leduc Hold'em sanity-check environment (`leduc.py`) and visual computer-use protocol contract (`envs.visual`).
-- `pokerguac.agents` — Heuristic baselines (`RandomLegal`, `CallingStation`, `TAG`, `LAG`), PyTorch Masked Actor-Critic (`network.py`), Universal Multi-Table Self-Play PPO via **PyTorch Lightning + Comet (`project="poker"`)** (`ppo_lightning.py`), Comet-first `CheckpointRegistry` (`registry.py`), and CLI entrypoints (`cli.py`).
+- `pokerguac.agents` — Complete bot & solver suite ([full math & algorithm guide](./pokerguac/agents/README.md)): Heuristic archetypes (`RandomLegal`, `CallingStation`, `Nit`, `TAG`, `LAG`), Monte Carlo showdown equity (`EquityPotOddsAgent`), exact Leduc `TabularDCFRSolver` / `TabularCFRPlusSolver` + `NashConv` exploitability, Brown et al. (2019) `DeepCFRTrainer` (`deep_cfr.py`), Masked Actor-Critic (`network.py`), Universal Multi-Table Self-Play PPO via **PyTorch Lightning + Comet (`project="poker"`)** (`ppo_lightning.py`), `SymbolicLLMAgent` (`llm_agent.py` with Anthropic/OpenAI/Offline backends), Comet-first `CheckpointRegistry` (`registry.py`), and CLI entrypoints (`cli.py`).
 - `pokerguac.eval` — Zero-sum/mask/determinism invariant gates (`invariants.py`) and $N$-seat rotational Duplicate-Deal evaluation (`bb/100 ± 95% CI`) (`duplicate.py`).
 - `pokerguac.app` — 100% offline-capable, container-ready FastAPI + WebSocket + Vanilla HTML/CSS/JS Poker UI (`server.py`, `session.py`, `telemetry.py`, `config.py`, `static/`) supporting **Play**, **Spectator + Policy HUD**, and **1280×800 Benchmark** modes.
 
@@ -27,15 +28,27 @@ conda activate poker && pip install -e '.[dev]'
   ```
   Environment variables (12-factor config): `POKERGUAC_HOST`, `POKERGUAC_PORT`, `POKERGUAC_CHECKPOINT_DIR`, `POKERGUAC_LOG_DIR`, `POKERGUAC_ADMIN_TOKEN`, `POKERGUAC_DEFAULT_SHOT_CLOCK_SEC`.
 
-- **Train Universal Multi-Table PPO (`pokerguac-train`):**
+- **Train Agents (`pokerguac-train --algo {ppo,deep_cfr,tabular_cfr}`):**
   ```bash
-  pokerguac-train --game nlhe --table-formats 2,3,6,9 --iterations 50 --num-envs 32 --steps-per-iter 2048 --device auto --output checkpoints/universal_ppo.pt
-  ```
-  Supports `--game leduc` for fast tabular sanity checks, `--ctde` for the 684-dim centralized critic, and `--comet` / `--no-comet` (`--project poker`).
+  # Universal Multi-Table Masked PPO (NLHE, 2-9 seats)
+  pokerguac-train --algo ppo --game nlhe --table-formats 2,3,6,9 --iterations 100 --num-envs 32 --steps-per-iter 2048 --device auto --output checkpoints/universal_ppo.pt
 
-- **Evaluate Duplicate-Deal Benchmarks (`pokerguac-eval`):**
+  # External-Sampling Deep CFR (NLHE, Brown et al. ICML 2019)
+  pokerguac-train --algo deep_cfr --game nlhe --device cuda --iterations 9 --traversals-per-iter 80 --advantage-steps 250 --strategy-steps 1500 --output checkpoints/deep_cfr.pt
+
+  # Exact Tabular Discounted CFR (Leduc Hold'em)
+  pokerguac-train --algo tabular_cfr --game leduc --iterations 1000 --output checkpoints/tabular_cfr_leduc.npz
+  ```
+  `--algo ppo` also supports `--game leduc`, `--ctde` (684-dim centralized critic), and `--comet` / `--no-comet` (`--project poker`).
+
+- **Evaluate Duplicate-Deal Benchmarks & Leduc `NashConv` (`pokerguac-eval`):**
   ```bash
-  pokerguac-eval --agent ppo --checkpoint universal_ppo.pt --opponents random,calling_station,tag,lag --num-players 2,6 --num-deals 100
+  # NLHE N-seat rotational Duplicate-Deal benchmark
+  # Supported --agent values: ppo, deep_cfr, equity, symbolic_llm, tabular_cfr, nit, tag, lag, calling_station, random
+  pokerguac-eval --agent deep_cfr --checkpoint checkpoints/deep_cfr.pt --opponents random,calling_station,nit,tag,lag,equity --num-players 2,6 --num-deals 100
+
+  # Exact Leduc Hold'em Best-Response NashConv & Exploitability
+  pokerguac-eval --agent tabular_cfr --num-deals 1000 --leduc-exploitability
   ```
 
 - **Run the Test Suite (`pytest`):**
@@ -172,23 +185,52 @@ All NLHE agents (2 to 9 seats) consume a fixed **268-dim `float32` ego-centric P
 
 During optional Centralized Training with Decentralized Execution (`--ctde`), the critic receives a **684-dim** tensor concatenating the `268`-dim POMDP observation with `8 × 52 = 416` opponent hole-card features.
 
-## Baseline & Universal PPO Duplicate-Deal Benchmarks
+## Baseline, Deep CFR & Universal PPO Benchmarks
 
-Verified N-seat rotational Duplicate-Deal benchmark results for a **100-iteration** (`204,800`-step, ~6-minute run on RTX 3090 Ti) `UniversalPPO` checkpoint (`checkpoints/universal_ppo.pt`), evaluated with `deterministic=True`, `50/100` blinds, `10,000` starting stack, and Common Random Numbers per `(deal_idx, seat_idx)`:
+For full mathematical derivations, POMDP contracts, and algorithmic details of every bot (`RandomLegal`, `CallingStation`, `Nit`, `TAG`, `LAG`, `EquityPotOdds`, `TabularDCFR`, `DeepCFR`, `UniversalPPO`, `SymbolicLLM`), see [`pokerguac/agents/README.md`](./pokerguac/agents/README.md).
 
-| Format | Deals / Total Hands | vs `RandomLegal` | vs `CallingStation` | vs `TAG` | vs `LAG` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Heads-Up (`2p`)** | `400` / `800` | `+480.30 ± 266.20 bb/100` | `+1187.08 ± 289.54 bb/100` | `-77.17 ± 136.51 bb/100` | `-168.65 ± 158.77 bb/100` |
-| **6-Max (`6p`)** | `250` / `1,500` | `+501.72 ± 214.13 bb/100` | `+1079.81 ± 406.43 bb/100` | `-92.99 ± 74.36 bb/100` | `-28.54 ± 66.65 bb/100` |
+### Leduc Hold'em Exact `NashConv` Exploitability
 
-> **Note:** These figures are from a short 6-minute `100`-iteration (`204,800`-step) baseline training run (`pokerguac-train`) and scale further with longer training (`--iterations 300+`).
+Computed via exact 288-infoset Best-Response traversal (`compute_leduc_exploitability`):
+
+| Policy / Solver | Exploitability | `NashConv` | `P0 EV` (chips/hand) |
+| :--- | :---: | :---: | :---: |
+| `UniformRandom` | `2.373611` | `4.747222` | `-0.078125` |
+| `Masked PPO` (`Leduc`, 40 iters, 32 envs, CUDA) | `0.874277` | `1.748554` | `-0.187260` |
+| `Deep CFR` (`Leduc`, 40 iters, 300 trav/iter) | `0.275309` | `0.550618` | `-0.123732` |
+| `Exact Tabular DCFR` (1,000 iters, 0.61s CPU) | **`0.000171`** | **`0.000342`** | `-0.085607` |
+
+### NLHE `2p` Heads-Up & `6p` 6-Max Duplicate-Deal Benchmarks (`bb/100 ± 95% CI`)
+
+Verified N-seat rotational Duplicate-Deal benchmark results (`seed=42`, `50/100` blinds, `10,000` starting stack, `deterministic=False`, Common Random Numbers per `(deal_idx, seat_idx)`):
+- `DeepCFR` (`checkpoints/deep_cfr.pt`): `9` outer iterations $\times$ `80` traversals (`720` traversals, `336.44s` on RTX 3090 Ti CUDA).
+- `UniversalPPO` (`checkpoints/universal_ppo.pt`): `100` iterations (`204,800` transitions, ~6 min on RTX 3090 Ti CUDA).
+- `EquityPotOdds`: `EquityPotOddsAgent(num_rollouts=200)` multi-way Monte Carlo showdown equity + pot-odds baseline.
+
+#### Heads-Up (`2p`, `200` Deals / `400` Hands)
+
+| Candidate | vs `RandomLegal` | vs `CallingStation` | vs `Nit` | vs `TAG` | vs `LAG` | vs `EquityPotOdds` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`DeepCFR`** | `-11.34 ± 383.17` | `+241.75 ± 494.26` | `+39.73 ± 99.20` | `-141.03 ± 177.36` | `-80.09 ± 194.47` | `-437.15 ± 453.91` |
+| **`UniversalPPO`** | `+299.38 ± 378.93` | `+1092.92 ± 445.44` | `-29.20 ± 139.17` | `-81.77 ± 191.89` | `-98.80 ± 201.68` | `-167.86 ± 353.42` |
+| **`EquityPotOdds`** | `+919.33 ± 465.46` | `+316.62 ± 93.69` | `+0.93 ± 105.91` | `-44.63 ± 208.22` | `+77.08 ± 223.26` | `+0.00 ± 0.00` |
+
+#### 6-Max (`6p`, `120` Deals / `720` Hands)
+
+| Candidate | vs `RandomLegal` | vs `CallingStation` | vs `Nit` | vs `TAG` | vs `LAG` | vs `EquityPotOdds` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`DeepCFR`** | `+800.17 ± 669.72` | `+238.18 ± 736.76` | `-163.51 ± 152.16` | `-418.02 ± 250.30` | `-588.64 ± 342.45` | `-569.42 ± 369.34` |
+| **`UniversalPPO`** | `+446.22 ± 303.42` | `+402.46 ± 579.58` | `-103.59 ± 86.63` | `-114.23 ± 79.63` | `+13.64 ± 97.17` | `-3.43 ± 236.01` |
+| **`EquityPotOdds`** | `+383.90 ± 358.07` | `+1709.01 ± 490.51` | `-30.26 ± 45.03` | `-120.81 ± 100.23` | `-147.11 ± 144.12` | `+0.00 ± 0.00` |
+
+> **Note:** Both neural checkpoints above are short ~6-minute RTX 3090 Ti baseline runs (`9` Deep CFR iterations = `720` traversals; `100` PPO iterations = `204,800` transitions) and scale further with larger compute budgets.
 
 ## Web App Modes & Security Architecture
 
 The FastAPI server (`pokerguac.app.server`) is strictly **server-authoritative** and **100% offline container-ready** (zero external CDNs, bundled `DejaVuSans` fonts under `/static/fonts/`, and local PNG card assets under `/assets/poker_deck/`).
 
 1. **Play Mode (`/?mode=play`)**
-   - Human player vs. `1–8` bots (`TAG`, `LAG`, `CallingStation`, `RandomLegal`, or `Universal PPO` from local checkpoints).
+   - Human player vs. `1–8` bots (`RandomLegal`, `CallingStation`, `Nit`, `TAG`, `LAG`, `EquityPotOdds`, `SymbolicLLM`, `UniversalPPO`, or `DeepCFR` from local checkpoints).
    - Supports discrete sizing buttons (`Fold`, `Check/Call`, `33%`, `75%`, `Pot`, `All-In`), bidirectional raise slider + exact numeric chip `RawAction` input (`raise_to`), keyboard hotkeys (`F`, `C`, `1`, `2`, `3`, `A`, `R`), and Chips / BB display toggle.
 2. **Spectator + Policy HUD Mode (`/?mode=spectator`)**
    - Bot-vs-Bot tables with **Step Turn**, **Autoplay** (adjustable speed), and an opt-in **Reveal Hole Cards** toggle (`reveal_all_cards`, strictly rejected outside spectator mode).

@@ -14,7 +14,9 @@ import uuid
 import numpy as np
 
 from pokerguac.agents.base import AgentPolicy, sanitize_action_probs
+from pokerguac.agents.equity import EquityPotOddsAgent
 from pokerguac.agents.heuristics import make_heuristic_agent
+from pokerguac.agents.llm_agent import SymbolicLLMAgent
 from pokerguac.agents.registry import DEFAULT_CHECKPOINT_NAME, CheckpointRegistry
 from pokerguac.app.config import AppConfig
 from pokerguac.app.telemetry import TelemetryLogger
@@ -41,6 +43,7 @@ SessionMode = Literal["play", "spectator", "benchmark"]
 DeckStyle = Literal["2color", "4color"]
 
 HEURISTIC_BOT_IDS: tuple[str, ...] = ("random", "calling_station", "nit", "tag", "lag")
+DEFAULT_DEEP_CFR_CHECKPOINT_NAME: str = "deep_cfr.pt"
 DEFAULT_BOT_LINEUP: tuple[str, ...] = ("tag", "lag", "nit", "calling_station", "random")
 ACTION_NAMES: tuple[str, ...] = tuple(act.name for act in PokerAction)
 
@@ -63,6 +66,28 @@ def _validate_int(value: object, name: str) -> int:
     return int(value)
 
 
+def _sample_action_from_probs(
+    probs: np.ndarray,
+    mask: np.ndarray,
+    *,
+    rng: np.random.Generator,
+    deterministic: bool = False,
+) -> int:
+    if deterministic:
+        masked_scores = np.where(mask, probs, -1.0)
+        return int(np.argmax(masked_scores))
+    probs_64 = np.where(mask, probs.astype(np.float64), 0.0)
+    total = float(probs_64.sum())
+    if total <= 0.0:
+        legal = np.flatnonzero(mask)
+        return int(legal[int(rng.integers(0, len(legal)))])
+    probs_64 /= total
+    action = int(rng.choice(len(probs_64), p=probs_64))
+    if not mask[action]:
+        action = int(np.flatnonzero(mask)[0])
+    return action
+
+
 def _serialize_card(card: int) -> dict[str, str]:
     code = card_to_str(card)
     return {
@@ -75,9 +100,12 @@ def _serialize_card(card: int) -> dict[str, str]:
 
 
 def list_available_bots(config: AppConfig) -> list[dict[str, Any]]:
-    """Return metadata for heuristic baselines and locally available neural checkpoints."""
+    """Return metadata for heuristic, equity, symbolic LLM, and neural checkpoint bots."""
     registry = CheckpointRegistry(checkpoint_dir=config.checkpoint_dir)
     ppo_path = registry.resolve_checkpoint(DEFAULT_CHECKPOINT_NAME, allow_remote=False)
+    deep_cfr_path = registry.resolve_checkpoint(
+        DEFAULT_DEEP_CFR_CHECKPOINT_NAME, allow_remote=False
+    )
 
     bots: list[dict[str, Any]] = [
         {
@@ -116,6 +144,20 @@ def list_available_bots(config: AppConfig) -> list[dict[str, Any]]:
             "description": "Loose-Aggressive positional heuristic.",
         },
         {
+            "id": "equity",
+            "name": "Equity Pot-Odds (Monte Carlo)",
+            "kind": "equity",
+            "available": True,
+            "description": "Strict-POMDP Monte Carlo showdown equity + pot-odds EV baseline.",
+        },
+        {
+            "id": "symbolic_llm",
+            "name": "Symbolic LLM (Text POMDP)",
+            "kind": "llm",
+            "available": True,
+            "description": "Strict-POMDP symbolic prompt + JSON action baseline (offline-safe).",
+        },
+        {
             "id": "universal_ppo",
             "name": "Universal PPO",
             "kind": "neural",
@@ -123,11 +165,19 @@ def list_available_bots(config: AppConfig) -> list[dict[str, Any]]:
             "checkpoint": DEFAULT_CHECKPOINT_NAME,
             "description": "Universal 2-9 seat Masked Self-Play PPO checkpoint.",
         },
+        {
+            "id": "deep_cfr",
+            "name": "Deep CFR (Neural GTO)",
+            "kind": "neural",
+            "available": deep_cfr_path is not None,
+            "checkpoint": DEFAULT_DEEP_CFR_CHECKPOINT_NAME,
+            "description": "External-Sampling Deep CFR neural GTO strategy checkpoint.",
+        },
     ]
 
     if config.checkpoint_dir.is_dir():
         for pt_file in sorted(config.checkpoint_dir.glob("*.pt")):
-            if pt_file.name == DEFAULT_CHECKPOINT_NAME:
+            if pt_file.name in (DEFAULT_CHECKPOINT_NAME, DEFAULT_DEEP_CFR_CHECKPOINT_NAME):
                 continue
             bots.append(
                 {
@@ -149,14 +199,25 @@ def load_bot_policy(
     allow_remote: bool = False,
     policy_cache: dict[str, AgentPolicy] | None = None,
 ) -> AgentPolicy:
-    """Instantiate a heuristic or checkpoint-backed ``AgentPolicy`` for ``bot_type``."""
+    """Instantiate a heuristic, equity, LLM, or checkpoint-backed ``AgentPolicy``."""
     raw = str(bot_type).strip()
     key = raw.lower()
     if key in HEURISTIC_BOT_IDS or key == "tight_passive":
         return make_heuristic_agent(key)
 
-    if key == "universal_ppo" or key.endswith(".pt"):
-        ckpt_name = DEFAULT_CHECKPOINT_NAME if key == "universal_ppo" else raw
+    if key == "equity":
+        return EquityPotOddsAgent()
+
+    if key == "symbolic_llm":
+        return SymbolicLLMAgent()
+
+    if key in ("universal_ppo", "deep_cfr") or key.endswith(".pt"):
+        if key == "universal_ppo":
+            ckpt_name = DEFAULT_CHECKPOINT_NAME
+        elif key == "deep_cfr":
+            ckpt_name = DEFAULT_DEEP_CFR_CHECKPOINT_NAME
+        else:
+            ckpt_name = raw
         if (
             "/" in ckpt_name
             or "\\" in ckpt_name
@@ -182,7 +243,8 @@ def load_bot_policy(
 
     raise ValueError(
         f"Unknown bot_type {bot_type!r}; expected one of "
-        "'random', 'calling_station', 'nit', 'tag', 'lag', 'universal_ppo', or a '.pt' checkpoint"
+        "'random', 'calling_station', 'nit', 'tag', 'lag', 'equity', "
+        "'symbolic_llm', 'universal_ppo', 'deep_cfr', or a '.pt' checkpoint"
     )
 
 
@@ -335,6 +397,9 @@ class PokerSession:
         self._last_timeout_applied: bool = False
         self._current_spectator_hud: dict[str, Any] | None = None
         self._last_step_spectator_hud: dict[str, Any] | None = None
+        self._pending_spectator_decision: (
+            tuple[int, int, int, int, np.ndarray, np.ndarray, dict[str, Any]] | None
+        ) = None
 
         self.telemetry.init_session(
             self.session_id,
@@ -440,13 +505,15 @@ class PokerSession:
             rewards_bb=self.engine.rewards_bb,
         )
 
-    def _compute_bot_hud_locked(self, actor_seat: int) -> dict[str, Any]:
+    def _evaluate_bot_turn_locked(
+        self, actor_seat: int
+    ) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
         policy = self.seat_policies[actor_seat]
         obs_dict = encode_obs_dict(self.engine, actor_seat)
         mask = np.asarray(obs_dict["action_mask"], dtype=bool)
         probs = sanitize_action_probs(policy.action_probs(obs_dict), mask)
         val = policy.value_estimate(obs_dict)
-        return {
+        hud = {
             "actor_seat": actor_seat,
             "player_id": self.engine.seats[actor_seat].player_id,
             "bot_type": self.seat_bot_types.get(actor_seat),
@@ -457,6 +524,11 @@ class PokerSession:
             "action_probs": [round(float(p), 6) for p in probs.tolist()],
             "value_estimate": round(float(val), 6) if val is not None else None,
         }
+        return hud, probs, mask
+
+    def _compute_bot_hud_locked(self, actor_seat: int) -> dict[str, Any]:
+        hud, _probs, _mask = self._evaluate_bot_turn_locked(actor_seat)
+        return hud
 
     def _step_single_bot_locked(self) -> tuple[ActionRecord, dict[str, Any]]:
         actor = self.engine.actor_seat
@@ -467,9 +539,22 @@ class PokerSession:
 
         t0 = time.perf_counter()
         policy = self.seat_policies[actor]
-        obs_dict = encode_obs_dict(self.engine, actor)
-        hud = self._compute_bot_hud_locked(actor)
-        action_idx = policy.act(obs_dict, rng=self._rng, deterministic=False)
+        pending = self._pending_spectator_decision
+        self._pending_spectator_decision = None
+        if (
+            pending is not None
+            and pending[0] == self.engine.hand_number
+            and pending[1] == len(self._hand_action_entries)
+            and pending[2] == actor
+            and pending[3] == id(policy)
+        ):
+            probs, mask, hud = pending[4], pending[5], pending[6]
+        else:
+            hud, probs, mask = self._evaluate_bot_turn_locked(actor)
+
+        action_idx = _sample_action_from_probs(
+            probs, mask, rng=self._rng, deterministic=False
+        )
         rec = self.engine.step(action_idx)
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -543,6 +628,7 @@ class PokerSession:
         self._last_timeout_applied = False
         self._current_spectator_hud = None
         self._last_step_spectator_hud = None
+        self._pending_spectator_decision = None
         self._clear_turn_timer_locked()
 
         self.engine.start_hand(seed=deal_seed, reset_stacks=reset_stacks)
@@ -570,8 +656,17 @@ class PokerSession:
             self._log_hand_finished_locked()
         elif self.mode == "spectator":
             assert self.engine.actor_seat is not None
-            self._current_spectator_hud = self._compute_bot_hud_locked(
-                self.engine.actor_seat
+            next_actor = self.engine.actor_seat
+            hud, probs, mask = self._evaluate_bot_turn_locked(next_actor)
+            self._current_spectator_hud = hud
+            self._pending_spectator_decision = (
+                self.engine.hand_number,
+                len(self._hand_action_entries),
+                next_actor,
+                id(self.seat_policies[next_actor]),
+                probs,
+                mask,
+                hud,
             )
         else:
             self._advance_bots_until_human_or_end_locked()
@@ -767,11 +862,21 @@ class PokerSession:
 
             if not self.engine.hand_in_progress:
                 self._current_spectator_hud = None
+                self._pending_spectator_decision = None
                 self._log_hand_finished_locked()
             else:
                 assert self.engine.actor_seat is not None
-                self._current_spectator_hud = self._compute_bot_hud_locked(
-                    self.engine.actor_seat
+                next_actor = self.engine.actor_seat
+                hud, probs, mask = self._evaluate_bot_turn_locked(next_actor)
+                self._current_spectator_hud = hud
+                self._pending_spectator_decision = (
+                    self.engine.hand_number,
+                    len(self._hand_action_entries),
+                    next_actor,
+                    id(self.seat_policies[next_actor]),
+                    probs,
+                    mask,
+                    hud,
                 )
 
             self.state_version += 1
