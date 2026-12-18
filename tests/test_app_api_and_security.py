@@ -643,9 +643,11 @@ def test_benchmark_deterministic_reset_shot_clock_and_jsonl_telemetry(
     assert counters["deck_style"] == "4color"
     assert counters["hotkeys_enabled"] is False
 
-    jsonl_path = log_dir / "telemetry.jsonl"
+    assert not (log_dir / "telemetry.jsonl").exists()
+    jsonl_path = log_dir / "sessions" / f"{sid}.jsonl"
     assert jsonl_path.is_file()
     lines = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert all(rec["session_id"] == sid for rec in lines)
     session_lines = [rec for rec in lines if rec["session_id"] == sid]
     events = {rec["event"] for rec in session_lines}
     assert {"hand_started", "turn_action", "hand_finished", "ui_event"}.issubset(events)
@@ -1535,6 +1537,51 @@ def test_freezeout_hero_busts_3p_auto_runs_bots_to_winner_and_hand_history_expor
     assert "[as ah]" in hand1_txt
     assert "2h" not in hand1_txt.lower()
     assert "7d" not in hand1_txt.lower()
+    assert "2h" not in json.dumps(hand1).lower()
+    assert "7d" not in json.dumps(hand1).lower()
+
+    # Verify per-session JSONL telemetry logs ALL dealt players' actual hole cards
+    # with [Hidden] annotation for mucked / unobservable hands
+    assert not (tmp_path / "logs" / "telemetry.jsonl").exists()
+    session_jsonl = tmp_path / "logs" / "sessions" / f"{sid}.jsonl"
+    assert session_jsonl.is_file()
+    jsonl_records = [
+        json.loads(line)
+        for line in session_jsonl.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert all(rec["session_id"] == sid for rec in jsonl_records)
+    hand_finished_recs = [rec for rec in jsonl_records if rec["event"] == "hand_finished"]
+    assert len(hand_finished_recs) == tw["total_hands"]
+
+    for rec in hand_finished_recs:
+        hc = rec["hole_cards"]
+        assert len(hc) >= 2
+        for seat_entry in hc.values():
+            assert len(seat_entry["cards"]) == 2
+            assert isinstance(seat_entry["observable"], bool)
+            assert seat_entry["mucked"] is (not seat_entry["observable"])
+
+    h1_rec = hand_finished_recs[0]
+    assert h1_rec["hand_number"] == 1
+    assert h1_rec["street"] == "SHOWDOWN"
+    h1_hc = h1_rec["hole_cards"]
+    assert set(h1_hc.keys()) == {"0", "1", "2"}
+    assert h1_hc["0"]["cards"] == ["ks", "kd"]
+    assert h1_hc["0"]["observable"] is True
+    assert h1_hc["0"]["mucked"] is False
+    assert h1_hc["0"]["visibility"] == "Visible"
+    assert h1_hc["0"]["display"] == "[ks kd]"
+    assert h1_hc["2"]["cards"] == ["as", "ah"]
+    assert h1_hc["2"]["observable"] is True
+    assert h1_hc["2"]["mucked"] is False
+    assert h1_hc["2"]["visibility"] == "Visible"
+    assert h1_hc["2"]["display"] == "[as ah]"
+    assert h1_hc["1"]["cards"] == ["2h", "7d"]
+    assert h1_hc["1"]["observable"] is False
+    assert h1_hc["1"]["mucked"] is True
+    assert h1_hc["1"]["visibility"] == "[Hidden]"
+    assert h1_hc["1"]["display"] == "[2h 7d] [Hidden]"
 
     # Verify /restart (without JSON body, matching browser Refresh Game click) restores full table
     restart_resp = client.post(

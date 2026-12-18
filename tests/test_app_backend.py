@@ -135,9 +135,45 @@ def test_telemetry_jsonl_and_grounding_gap_counters(tmp_path: Path) -> None:
         "turn_action",
         "hand_finished",
     ]
-    raw_lines = (tmp_path / "logs" / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()
+    assert records[-1]["contested_pot"] == 150
+
+    assert not (tmp_path / "logs" / "telemetry.jsonl").exists()
+    sess1_path = tmp_path / "logs" / "sessions" / f"{sid}.jsonl"
+    assert sess1_path.is_file()
+    raw_lines = sess1_path.read_text(encoding="utf-8").splitlines()
     assert len(raw_lines) == 6
     assert json.loads(raw_lines[4])["source"] == "shot_clock_timeout"
+    assert all(json.loads(line)["session_id"] == sid for line in raw_lines)
+
+    # Log a second session and verify strict per-session JSONL file separation & read_records()
+    sid2 = "sess_telemetry_2"
+    logger.log_hand_started(
+        session_id=sid2,
+        mode="play",
+        hand_number=1,
+        seed=456,
+        button_seat=0,
+        sb_seat=0,
+        bb_seat=1,
+        sb=50,
+        bb=100,
+        ante=0,
+        stacks={0: 10_000, 1: 10_000},
+    )
+    sess2_path = tmp_path / "logs" / "sessions" / f"{sid2}.jsonl"
+    assert sess2_path.is_file()
+    sess2_lines = sess2_path.read_text(encoding="utf-8").splitlines()
+    assert len(sess2_lines) == 1
+    assert json.loads(sess2_lines[0])["session_id"] == sid2
+    assert len(sess1_path.read_text(encoding="utf-8").splitlines()) == 6
+
+    all_records = logger.read_records()
+    assert len(all_records) == 7
+    assert [r["event"] for r in logger.read_records(session_id=sid2)] == ["hand_started"]
+
+    for bad_sid in ("", "  ", "../evil", "a/b", "a\\b", "bad.id", "bad id"):
+        with pytest.raises(ValueError):
+            logger.session_log_path(bad_sid)
 
 
 def test_pomdp_anti_leak_and_admin_token_split(tmp_path: Path) -> None:

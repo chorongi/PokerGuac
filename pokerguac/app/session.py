@@ -680,6 +680,30 @@ class PokerSession:
 
     def _log_hand_finished_locked(self) -> None:
         self._clear_turn_timer_locked()
+        won_by_seat, uncalled_by_seat, contested_pot, _ = (
+            _compute_settlement_breakdown(self.engine)
+        )
+        hole_cards_telemetry: dict[int, dict[str, Any]] = {}
+        for s in self.engine.seats:
+            if not s.occupied or not s.in_hand or s.hole_cards is None:
+                continue
+            cards = [card_to_str(s.hole_cards[0]), card_to_str(s.hole_cards[1])]
+            observable = self._should_reveal_seat_cards_locked(s.seat_idx)
+            mucked = not observable
+            display = (
+                f"[{cards[0]} {cards[1]}]"
+                if observable
+                else f"[{cards[0]} {cards[1]}] [Hidden]"
+            )
+            hole_cards_telemetry[s.seat_idx] = {
+                "player_id": s.player_id,
+                "cards": cards,
+                "observable": observable,
+                "mucked": mucked,
+                "visibility": "Visible" if observable else "[Hidden]",
+                "display": display,
+            }
+
         self.telemetry.log_hand_finished(
             session_id=self.session_id,
             hand_number=self.engine.hand_number,
@@ -689,6 +713,10 @@ class PokerSession:
             payouts=self.engine.payouts,
             net_chips=self.engine.net_chips,
             rewards_bb=self.engine.rewards_bb,
+            hole_cards=hole_cards_telemetry,
+            contested_pot=contested_pot,
+            won_amounts=won_by_seat,
+            uncalled_returns=uncalled_by_seat,
         )
         self._capture_completed_hand_locked()
         if self.carry_over_stacks and not self._simulating_runout:

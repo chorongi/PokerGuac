@@ -125,21 +125,18 @@ In Duplicate-Deal benchmarks (`2p` `200` deals / `400` hands; `6p` `120` deals /
 
 ---
 
-## OBS-04: Web App Hand History & Telemetry Architecture (`logs/telemetry.jsonl`)
+## OBS-04: Web App Hand History & Per-Session Telemetry Architecture (`logs/sessions/<session_id>.jsonl`)
 
-### Current Behavior
+### Current Behavior (Upgraded from Single `logs/telemetry.jsonl`)
 
-The FastAPI Web App (`pokerguac/app/`) persists live session telemetry via `TelemetryLogger` (`pokerguac/app/telemetry.py`) into a single append-only, thread-safe file (`logs/telemetry.jsonl`, opened with `"a"` under `threading.Lock`) that survives across browser sessions and server restarts.
+The FastAPI Web App (`pokerguac/app/`) persists live session telemetry via `TelemetryLogger` (`pokerguac/app/telemetry.py`) into **per-session append-only JSONL files** under `$POKERGUAC_LOG_DIR/sessions/<session_id>.jsonl` (validated against `[A-Za-z0-9_-]+` to prevent path traversal, opened with `"a"` under `threading.Lock`).
 
 - **Event Stream Schema:** Logs `hand_started`, `turn_action`, `hand_finished`, and `ui_event` (`disabled_control_click`, `invalid_bet_input`, `confirm_allin_cancelled`, `shot_clock_timeout`, `deck_style`, `hotkeys_enabled`, `confirm_allin_modal`) with UTC timestamps (`timestamp`, `ts_ms`) and per-session grounding-gap counters.
+- **Post-Hand Dealt Hole Cards with `[Hidden]` Muck Annotations:** In on-disk `hand_finished` records (`logs/sessions/<session_id>.jsonl`), every dealt player's actual `cards` are logged alongside `observable` / `mucked` booleans and `display` (`"[Qh Qd]"` when observable vs `"[7c 2d] [Hidden]"` when mucked / folded / won without showdown), plus `contested_pot`, `won_amounts`, and `uncalled_returns`.
+- **POMDP-Filtered Browser Hand-History Export & Freezeout Winner Modal:** Client-facing `GET /api/sessions/{session_id}/hand_history?format=txt|json` (`X-Seat-Token`, wired to the **Download Full Hand History** button in `#winner-modal`) remains strictly POMDP-filtered so unrevealed opponent cards stay `[Hidden]` without leaking mucked holdings over client tokens.
 - **Single-Pass Bot Decision Caching:** `PokerSession` caches each bot's evaluated HUD/action tuple in `_evaluate_bot_turn_locked` / `_pending_spectator_decision` before stepping, **halving live `SymbolicLLMAgent` API calls** (preventing duplicate LLM inference between Spectator HUD pre-display and turn execution).
-
-### Current Operational Limitations
-
-1. **Unbounded Single-File Growth & Linear Scans:** Every session across the lifetime of the server appends to the single `logs/telemetry.jsonl` file, and `read_records(session_id)` performs a full linear scan over the file.
-2. **Missing Post-Hand Dealt `hole_cards` in `hand_finished`:** To preserve strict server-side POMDP isolation during live play, `hand_finished` does not record all players' private dealt `hole_cards` unless exposed live via the admin `ground-truth` inspection endpoint. As a result, offline post-session hand-history review cannot reconstruct folded opponent hands or run post-hoc exact EV/GTO solver audits.
 
 ### Next-Iteration Upgrade Path
 
-1. **Per-Session Rotated JSONL or Indexed SQLite:** Partition logs into `logs/sessions/<date>_<session_id>.jsonl` or migrate to an indexed SQLite store (`logs/hands.db` indexed on `(session_id, hand_number, event_type)`) for $O(\log N)$ session queries and bounded file sizes.
-2. **Post-Hand Dealt Hole Cards & PokerStars-Format Export:** Emit revealed + mucked `hole_cards` into the server-only `hand_finished` audit record **strictly after the hand transitions to terminal state** (never over the live client WebSocket), enabling one-click **PokerStars-format `.txt` hand-history export** for external GTO solvers (PioSolver / GTO+) and RL dataset ingestion.
+1. **Indexed SQLite Analytics Store:** Optionally mirror `logs/sessions/<session_id>.jsonl` into an indexed SQLite store (`logs/hands.db` indexed on `(session_id, hand_number, event_type)`) for cross-session aggregate queries at multi-thousand-session scale.
+2. **External Solver Export Adapter:** Add an admin-only converter from `logs/sessions/<session_id>.jsonl` to canonical **PokerStars-format `.txt`** hand histories for direct import into external GTO tools (PioSolver / GTO+ / PokerTracker).

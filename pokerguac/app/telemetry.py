@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Literal
@@ -53,14 +54,30 @@ def _json_safe_dict_keys(mapping: Mapping[Any, Any]) -> dict[str, Any]:
 
 
 class TelemetryLogger:
-    """Append-only thread-safe JSONL telemetry logger with per-session grounding-gap counters."""
+    """Append-only thread-safe per-session JSONL telemetry logger with grounding-gap counters."""
 
-    def __init__(self, log_dir: Path | str, filename: str = "telemetry.jsonl") -> None:
+    def __init__(self, log_dir: Path | str) -> None:
         self.log_dir: Path = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        self.log_path: Path = self.log_dir / filename
+        self.sessions_dir: Path = self.log_dir / "sessions"
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._session_counters: dict[str, dict[str, Any]] = {}
+
+    def session_log_path(self, session_id: str) -> Path:
+        """Validate ``session_id`` and return its per-session JSONL file path."""
+        if not isinstance(session_id, str):
+            raise ValueError(f"Invalid session_id {session_id!r}; expected a non-empty string")
+        cleaned = session_id.strip()
+        if (
+            not cleaned
+            or cleaned != session_id
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", cleaned)
+        ):
+            raise ValueError(
+                f"Invalid session_id {session_id!r}; only [A-Za-z0-9_-] characters are allowed"
+            )
+        return self.sessions_dir / f"{cleaned}.jsonl"
 
     def _ensure_session_locked(self, session_id: str) -> dict[str, Any]:
         counters = self._session_counters.get(session_id)
@@ -70,6 +87,8 @@ class TelemetryLogger:
         return counters
 
     def _write_record_locked(self, record: dict[str, Any]) -> dict[str, Any]:
+        session_id = str(record["session_id"])
+        target_path = self.session_log_path(session_id)
         now = datetime.now(timezone.utc)
         payload = {
             "timestamp": now.isoformat(),
@@ -77,8 +96,8 @@ class TelemetryLogger:
             **record,
         }
         line = json.dumps(payload, separators=(",", ":"), sort_keys=False)
-        self.log_dir.mkdir(parents=True, exist_ok=True)
-        with self.log_path.open("a", encoding="utf-8") as fh:
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        with target_path.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
         return payload
 
@@ -200,24 +219,36 @@ class TelemetryLogger:
         payouts: Mapping[int | str, int],
         net_chips: Mapping[int | str, int],
         rewards_bb: Mapping[int | str, float],
+        hole_cards: Mapping[int | str, Mapping[str, Any]] | None = None,
+        contested_pot: int | None = None,
+        won_amounts: Mapping[int | str, int] | None = None,
+        uncalled_returns: Mapping[int | str, int] | None = None,
     ) -> dict[str, Any]:
         """Log a ``hand_finished`` JSONL telemetry event."""
         with self._lock:
             counters = self._ensure_session_locked(session_id)
             counters["hands_finished"] += 1
-            return self._write_record_locked(
-                {
-                    "event": "hand_finished",
-                    "session_id": session_id,
-                    "hand_number": int(hand_number),
-                    "street": str(street),
-                    "board": list(board),
-                    "total_pot": int(total_pot),
-                    "payouts": _json_safe_dict_keys(payouts),
-                    "net_chips": _json_safe_dict_keys(net_chips),
-                    "rewards_bb": {str(k): float(v) for k, v in rewards_bb.items()},
-                }
-            )
+            record: dict[str, Any] = {
+                "event": "hand_finished",
+                "session_id": session_id,
+                "hand_number": int(hand_number),
+                "street": str(street),
+                "board": list(board),
+                "total_pot": int(total_pot),
+                "contested_pot": (
+                    int(contested_pot) if contested_pot is not None else int(total_pot)
+                ),
+                "payouts": _json_safe_dict_keys(payouts),
+                "net_chips": _json_safe_dict_keys(net_chips),
+                "rewards_bb": {str(k): float(v) for k, v in rewards_bb.items()},
+            }
+            if won_amounts is not None:
+                record["won_amounts"] = _json_safe_dict_keys(won_amounts)
+            if uncalled_returns is not None:
+                record["uncalled_returns"] = _json_safe_dict_keys(uncalled_returns)
+            if hole_cards is not None:
+                record["hole_cards"] = {str(k): dict(v) for k, v in hole_cards.items()}
+            return self._write_record_locked(record)
 
     def log_ui_event(
         self,
@@ -297,21 +328,42 @@ class TelemetryLogger:
             }
 
     def read_records(self, session_id: str | None = None) -> list[dict[str, Any]]:
-        """Read logged JSONL telemetry records (optionally filtered by ``session_id``)."""
-        with self._lock:
-            if not self.log_path.is_file():
-                return []
-            lines = self.log_path.read_text(encoding="utf-8").splitlines()
+        """Read logged JSONL telemetry records (optionally scoped to ``session_id``)."""
+        if session_id is not None:
+            target = self.session_log_path(session_id)
+            with self._lock:
+                if not target.is_file():
+                    return []
+                lines = target.read_text(encoding="utf-8").splitlines()
+            records: list[dict[str, Any]] = []
+            for raw_line in lines:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                records.append(json.loads(stripped))
+            return records
 
-        records: list[dict[str, Any]] = []
-        for raw_line in lines:
+        with self._lock:
+            if not self.sessions_dir.is_dir():
+                return []
+            files = sorted(self.sessions_dir.glob("*.jsonl"))
+            file_lines: list[str] = []
+            for path in files:
+                if path.is_file():
+                    file_lines.extend(path.read_text(encoding="utf-8").splitlines())
+
+        indexed_records: list[tuple[int, int, dict[str, Any]]] = []
+        idx = 0
+        for raw_line in file_lines:
             stripped = raw_line.strip()
             if not stripped:
                 continue
             parsed = json.loads(stripped)
-            if session_id is None or parsed.get("session_id") == session_id:
-                records.append(parsed)
-        return records
+            ts_ms = int(parsed.get("ts_ms", 0) or 0)
+            indexed_records.append((ts_ms, idx, parsed))
+            idx += 1
+        indexed_records.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in indexed_records]
 
 
 __all__ = [
