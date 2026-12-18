@@ -10,7 +10,7 @@ import secrets
 from typing import Any, Literal
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 import uvicorn
@@ -65,6 +65,14 @@ class SubmitActionRequest(BaseModel):
     kind: Literal["fold", "check_call", "raise_to"] | None = None
     raise_to: int | None = None
     raw_action: dict[str, Any] | None = None
+
+
+class NextHandRequest(BaseModel):
+    """Optional payload for ``POST /api/sessions/{session_id}/next_hand`` and ``/restart``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seed: int | None = None
 
 
 class SpectatorConfigRequest(BaseModel):
@@ -332,13 +340,15 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     @app.post("/api/sessions/{session_id}/next_hand")
     async def post_next_hand(
         session_id: str,
+        body: NextHandRequest | None = Body(default=None),
         x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
         token: str | None = Query(default=None),
     ) -> dict[str, Any]:
         session = _lookup_session_or_404(session_manager, session_id)
         resolved_token = _resolve_seat_token(x_seat_token, token)
+        req_seed = body.seed if body is not None else None
         try:
-            result = session.start_next_hand(resolved_token)
+            result = session.start_next_hand(resolved_token, seed=req_seed)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
@@ -346,6 +356,50 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         ws_hub.notify(session_id, session.state_version)
         return result
+
+    @app.post("/api/sessions/{session_id}/restart")
+    async def post_restart_session(
+        session_id: str,
+        body: NextHandRequest | None = Body(default=None),
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        session = _lookup_session_or_404(session_manager, session_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+        req_seed = body.seed if body is not None else None
+        try:
+            result = session.restart_game(resolved_token, seed=req_seed)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        ws_hub.notify(session_id, session.state_version)
+        return result
+
+    @app.get("/api/sessions/{session_id}/hand_history", response_model=None)
+    async def get_session_hand_history(
+        session_id: str,
+        format: Literal["txt", "json"] = Query(default="txt"),
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> PlainTextResponse | dict[str, Any]:
+        session = _lookup_session_or_404(session_manager, session_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+        try:
+            if format == "json":
+                return session.export_hand_history_data(resolved_token)
+            txt = session.export_hand_history_text(resolved_token)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        filename = f"pokerguac_hand_history_{session.session_id[:8]}.txt"
+        return PlainTextResponse(
+            content=txt,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
 
     @app.post("/api/sessions/{session_id}/step")
     async def post_spectator_step(
@@ -619,6 +673,7 @@ __all__ = [
     "STATIC_DIR",
     "CreateSessionRequest",
     "SubmitActionRequest",
+    "NextHandRequest",
     "SpectatorConfigRequest",
     "UIEventRequest",
     "AdminResetRequest",

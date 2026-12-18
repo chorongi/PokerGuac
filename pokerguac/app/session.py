@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import copy
 from numbers import Integral
 from pathlib import Path
 import secrets
@@ -28,7 +29,13 @@ from pokerguac.core.cards import (
     hand_category,
 )
 from pokerguac.core.engine import PokerEngine
-from pokerguac.core.pots import DEFAULT_ANTE, DEFAULT_BB, DEFAULT_SB, DEFAULT_STARTING_STACK
+from pokerguac.core.pots import (
+    DEFAULT_ANTE,
+    DEFAULT_BB,
+    DEFAULT_SB,
+    DEFAULT_STARTING_STACK,
+    SidePot,
+)
 from pokerguac.core.state import (
     MAX_SEATS,
     MIN_SEATS,
@@ -46,6 +53,7 @@ HEURISTIC_BOT_IDS: tuple[str, ...] = ("random", "calling_station", "nit", "tag",
 DEFAULT_DEEP_CFR_CHECKPOINT_NAME: str = "deep_cfr.pt"
 DEFAULT_BOT_LINEUP: tuple[str, ...] = ("tag", "lag", "nit", "calling_station", "random")
 ACTION_NAMES: tuple[str, ...] = tuple(act.name for act in PokerAction)
+MAX_BOT_RUNOUT_HANDS: int = 500
 
 _HAND_CATEGORY_LABELS: dict[HandCategory, str] = {
     HandCategory.HIGH_CARD: "High Card",
@@ -97,6 +105,55 @@ def _serialize_card(card: int) -> dict[str, str]:
         "suit": code[1],
         "asset": f"/assets/poker_deck/{card_asset_name(card)}",
     }
+
+
+def _compute_settlement_breakdown(
+    eng: PokerEngine,
+) -> tuple[dict[int, int], dict[int, int], int, list[SidePot]]:
+    """Separate contested pot winnings from uncalled excess bet refunds at hand completion."""
+    if eng.hand_in_progress or eng.hand_number == 0:
+        live = eng.live_pots() if (eng.hand_in_progress and eng.total_pot > 0) else []
+        return {}, {}, eng.total_pot, live
+
+    uncalled_by_seat: dict[int, int] = {}
+    won_by_seat: dict[int, int] = {}
+    for s in eng.seats:
+        if not s.in_hand:
+            continue
+        max_other = max(
+            (o.total_committed for o in eng.seats if o.seat_idx != s.seat_idx),
+            default=0,
+        )
+        uncalled = max(0, s.total_committed - max_other)
+        raw_payout = eng.payouts.get(s.seat_idx, 0)
+        won = max(0, raw_payout - uncalled)
+        uncalled_by_seat[s.seat_idx] = uncalled
+        won_by_seat[s.seat_idx] = won
+
+    total_uncalled = sum(uncalled_by_seat.values())
+    contested_pot = max(0, eng.total_pot - total_uncalled)
+
+    contested_pots = list(eng.side_pots)
+    if total_uncalled > 0 and contested_pots:
+        uncalled_seats = [
+            (seat_idx, amt)
+            for seat_idx, amt in uncalled_by_seat.items()
+            if amt > 0
+        ]
+        if len(uncalled_seats) == 1:
+            u_seat, u_amt = uncalled_seats[0]
+            last_pot = contested_pots[-1]
+            if last_pot.eligible_seats == (u_seat,):
+                remaining = last_pot.amount - u_amt
+                if remaining > 0:
+                    contested_pots[-1] = SidePot(
+                        amount=remaining,
+                        eligible_seats=last_pot.eligible_seats,
+                    )
+                else:
+                    contested_pots.pop()
+
+    return won_by_seat, uncalled_by_seat, contested_pot, contested_pots
 
 
 def list_available_bots(config: AppConfig) -> list[dict[str, Any]]:
@@ -400,6 +457,10 @@ class PokerSession:
         self._pending_spectator_decision: (
             tuple[int, int, int, int, np.ndarray, np.ndarray, dict[str, Any]] | None
         ) = None
+        self.game_over: bool = False
+        self.table_winner: dict[str, Any] | None = None
+        self._completed_hands_history: list[dict[str, Any]] = []
+        self._simulating_runout: bool = False
 
         self.telemetry.init_session(
             self.session_id,
@@ -492,6 +553,131 @@ class PokerSession:
         self._hand_action_entries.append(entry)
         return entry
 
+    def _capture_completed_hand_locked(self) -> dict[str, Any]:
+        eng = self.engine
+        is_showdown = (not eng.hand_in_progress) and (eng.street == Street.SHOWDOWN)
+        won_by_seat, uncalled_by_seat, contested_pot, _ = (
+            _compute_settlement_breakdown(eng)
+        )
+
+        seats_record: list[dict[str, Any]] = []
+        for s in eng.seats:
+            if not s.occupied:
+                continue
+            reveal = self._should_reveal_seat_cards_locked(s.seat_idx)
+            hole_cards: list[str] | None = (
+                [card_to_str(s.hole_cards[0]), card_to_str(s.hole_cards[1])]
+                if (reveal and s.hole_cards is not None)
+                else None
+            )
+            cat_label: str | None = None
+            if (
+                is_showdown
+                and s.in_hand
+                and not s.folded
+                and s.seat_idx in eng.hand_scores
+            ):
+                cat_label = _HAND_CATEGORY_LABELS[
+                    hand_category(eng.hand_scores[s.seat_idx])
+                ]
+
+            seats_record.append(
+                {
+                    "seat_idx": s.seat_idx,
+                    "player_id": s.player_id,
+                    "is_human": s.seat_idx == self.human_seat,
+                    "bot_type": self.seat_bot_types.get(s.seat_idx),
+                    "in_hand": s.in_hand,
+                    "folded": s.folded,
+                    "initial_stack": s.initial_hand_stack,
+                    "ending_stack": s.stack,
+                    "total_committed": s.total_committed,
+                    "payout": eng.payouts.get(s.seat_idx, 0),
+                    "won_amount": won_by_seat.get(s.seat_idx, 0),
+                    "uncalled_return": uncalled_by_seat.get(s.seat_idx, 0),
+                    "net_chips": eng.net_chips.get(s.seat_idx, 0),
+                    "hole_cards": hole_cards,
+                    "hand_category_label": cat_label,
+                }
+            )
+
+        record: dict[str, Any] = {
+            "hand_number": eng.hand_number,
+            "street": eng.street.name,
+            "sb": eng.sb,
+            "bb": eng.bb,
+            "ante": eng.ante,
+            "button_seat": eng.button_seat,
+            "sb_seat": eng.sb_seat,
+            "bb_seat": eng.bb_seat,
+            "board": [card_to_str(c) for c in eng.board],
+            "seats": seats_record,
+            "total_pot": eng.total_pot,
+            "contested_pot": contested_pot,
+            "actions": [dict(a) for a in self._hand_action_entries],
+        }
+        self._completed_hands_history.append(record)
+        return record
+
+    def _check_or_run_to_table_winner_locked(self) -> None:
+        eng = self.engine
+        occupied = [s for s in eng.seats if s.occupied]
+        solvent = [s for s in occupied if s.stack > 0]
+
+        if len(solvent) == 1:
+            champ = solvent[0]
+            is_human = champ.seat_idx == self.human_seat
+            self.game_over = True
+            self.table_winner = {
+                "seat_idx": champ.seat_idx,
+                "player_id": champ.player_id,
+                "is_human": is_human,
+                "bot_type": self.seat_bot_types.get(champ.seat_idx),
+                "final_stack": champ.stack,
+                "total_hands": eng.hand_number,
+                "hero_eliminated_hand": (
+                    eng.hand_number
+                    if (self.human_seat is not None and not is_human)
+                    else None
+                ),
+                "simulated_bot_hands": 0,
+            }
+            return
+
+        if (
+            self.human_seat is not None
+            and eng.seats[self.human_seat].in_hand
+            and eng.seats[self.human_seat].stack <= 0
+            and len(solvent) >= 2
+        ):
+            hero_bust_hand = eng.hand_number
+            simulated_hands = 0
+            try:
+                self._simulating_runout = True
+                while len(solvent) >= 2 and simulated_hands < MAX_BOT_RUNOUT_HANDS:
+                    self._begin_hand_locked(seed=None, reset_stacks=None)
+                    simulated_hands += 1
+                    solvent = [s for s in occupied if s.stack > 0]
+            finally:
+                self._simulating_runout = False
+
+            champ = (
+                solvent[0]
+                if len(solvent) == 1
+                else max(solvent, key=lambda s: (s.stack, -s.seat_idx))
+            )
+            self.game_over = True
+            self.table_winner = {
+                "seat_idx": champ.seat_idx,
+                "player_id": champ.player_id,
+                "is_human": False,
+                "bot_type": self.seat_bot_types.get(champ.seat_idx),
+                "final_stack": champ.stack,
+                "total_hands": eng.hand_number,
+                "hero_eliminated_hand": hero_bust_hand,
+                "simulated_bot_hands": simulated_hands,
+            }
+
     def _log_hand_finished_locked(self) -> None:
         self._clear_turn_timer_locked()
         self.telemetry.log_hand_finished(
@@ -504,6 +690,9 @@ class PokerSession:
             net_chips=self.engine.net_chips,
             rewards_bb=self.engine.rewards_bb,
         )
+        self._capture_completed_hand_locked()
+        if self.carry_over_stacks and not self._simulating_runout:
+            self._check_or_run_to_table_winner_locked()
 
     def _evaluate_bot_turn_locked(
         self, actor_seat: int
@@ -595,20 +784,7 @@ class PokerSession:
     def _prepare_rebuy_map_locked(self) -> int | dict[int, int] | None:
         if not self.carry_over_stacks:
             return self.starting_stack
-
-        occupied = [s for s in self.engine.seats if s.occupied]
-        solvent = [s for s in occupied if s.stack > 0]
-        rebuys: dict[int, int] = {}
-
-        if len(solvent) < MIN_SEATS:
-            for s in occupied:
-                if s.stack <= 0:
-                    rebuys[s.seat_idx] = self.starting_stack
-
-        if self.human_seat is not None and self.engine.seats[self.human_seat].stack <= 0:
-            rebuys[self.human_seat] = self.starting_stack
-
-        return rebuys if rebuys else None
+        return None
 
     def _begin_hand_locked(
         self,
@@ -848,7 +1024,11 @@ class PokerSession:
             self.verify_token(token)
             if self.mode != "spectator":
                 raise ValueError("step_spectator is only available in 'spectator' mode")
-            if not self.engine.hand_in_progress or self.engine.actor_seat is None:
+            if (
+                self.game_over
+                or not self.engine.hand_in_progress
+                or self.engine.actor_seat is None
+            ):
                 return {
                     "session_id": self.session_id,
                     "stepped": False,
@@ -915,9 +1095,13 @@ class PokerSession:
         *,
         seed: int | None = None,
     ) -> dict[str, Any]:
-        """Start the next hand once the current hand is over, re-buying busted seats if needed."""
+        """Start the next hand once the current hand is over (raises if freezeout game is over)."""
         with self._lock:
             self.verify_token(token)
+            if self.game_over:
+                raise ValueError(
+                    "Table has finished with a winner; restart the game to play again"
+                )
             if self.engine.hand_in_progress:
                 raise ValueError(
                     "Cannot start next hand while the current hand is still in progress"
@@ -928,6 +1112,212 @@ class PokerSession:
                 "session_id": self.session_id,
                 "state": self.build_client_state(token),
             }
+
+    def restart_game(
+        self,
+        token: str | None,
+        *,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        """Reset freezeout state, hand counter, history, and all occupied stacks to ``starting_stack``."""
+        with self._lock:
+            self.verify_token(token)
+            validated_seed = (
+                _validate_int(seed, "seed") if seed is not None else None
+            )
+            self.game_over = False
+            self.table_winner = None
+            self._completed_hands_history = []
+            self.engine.hand_number = 0
+            self.engine.button_seat = None
+            self._begin_hand_locked(
+                seed=validated_seed,
+                reset_stacks=self.starting_stack,
+            )
+            return {
+                "session_id": self.session_id,
+                "state": self.build_client_state(token),
+            }
+
+    def export_hand_history_data(self, token: str | None) -> dict[str, Any]:
+        """Return strictly POMDP-filtered completed-hands history payload for ``token``."""
+        with self._lock:
+            self.verify_token(token)
+            return {
+                "session_id": self.session_id,
+                "mode": self.mode,
+                "num_players": self.num_players,
+                "sb": self.engine.sb,
+                "bb": self.engine.bb,
+                "ante": self.engine.ante,
+                "starting_stack": self.starting_stack,
+                "carry_over_stacks": self.carry_over_stacks,
+                "game_over": self.game_over,
+                "table_winner": (
+                    dict(self.table_winner) if self.table_winner is not None else None
+                ),
+                "completed_hands_count": len(self._completed_hands_history),
+                "hands": copy.deepcopy(self._completed_hands_history),
+            }
+
+    def export_hand_history_text(self, token: str | None) -> str:
+        """Format a readable, strictly POMDP-filtered ``.txt`` session hand-history report."""
+        with self._lock:
+            self.verify_token(token)
+            blinds_hdr = f"{self.engine.sb}/{self.engine.bb}"
+            if self.engine.ante:
+                blinds_hdr += f" (Ante {self.engine.ante})"
+
+            lines: list[str] = [
+                "PokerGuac Session Hand History",
+                "==============================",
+                f"Session ID: {self.session_id}",
+                f"Mode: {self.mode}",
+                f"Blinds: {blinds_hdr}",
+                f"Starting Stack: {self.starting_stack}",
+                f"Completed Hands: {len(self._completed_hands_history)}",
+            ]
+            if self.table_winner is not None:
+                tw = self.table_winner
+                lines.append(
+                    f"Table Winner: {tw['player_id']} (Seat {tw['seat_idx']}) "
+                    f"in {tw['total_hands']} hands (Final Stack: {tw['final_stack']})"
+                )
+                if tw.get("hero_eliminated_hand") is not None and not tw.get("is_human"):
+                    lines.append(
+                        f"Hero Eliminated: Hand #{tw['hero_eliminated_hand']} "
+                        f"({tw.get('simulated_bot_hands', 0)} remaining bot hands simulated)"
+                    )
+
+            lines.append("")
+
+            if not self._completed_hands_history:
+                lines.append("No completed hands recorded yet.")
+                return "\n".join(lines) + "\n"
+
+            for hand in self._completed_hands_history:
+                h_blinds = f"{hand['sb']}/{hand['bb']}"
+                if hand.get("ante"):
+                    h_blinds += f" (Ante {hand['ante']})"
+                lines.append(
+                    f"=== Hand #{hand['hand_number']} | Blinds {h_blinds} "
+                    f"| Button Seat {hand['button_seat']} ==="
+                )
+                lines.append("Seats:")
+                for s in hand["seats"]:
+                    roles: list[str] = []
+                    if s["seat_idx"] == hand["button_seat"]:
+                        roles.append("BTN")
+                    if s["seat_idx"] == hand["sb_seat"]:
+                        roles.append("SB")
+                    if s["seat_idx"] == hand["bb_seat"]:
+                        roles.append("BB")
+                    role_str = f" [{'/'.join(roles)}]" if roles else ""
+                    if not s["in_hand"]:
+                        lines.append(
+                            f"  Seat {s['seat_idx']}: {s['player_id']} "
+                            f"(Sitting Out / Stack: {s['initial_stack']})"
+                        )
+                    else:
+                        cards_txt = (
+                            f"[{' '.join(s['hole_cards'])}]"
+                            if s["hole_cards"] is not None
+                            else "[Hidden]"
+                        )
+                        lines.append(
+                            f"  Seat {s['seat_idx']}: {s['player_id']}{role_str} "
+                            f"(Stack: {s['initial_stack']}) | Hole Cards: {cards_txt}"
+                        )
+
+                board_cards: list[str] = list(hand["board"])
+                actions: list[dict[str, Any]] = hand["actions"]
+                if actions:
+                    last_street: str | None = None
+                    for act in actions:
+                        street_name = str(act["street"])
+                        if street_name != last_street:
+                            last_street = street_name
+                            if street_name == "FLOP" and len(board_cards) >= 3:
+                                lines.append(f"[FLOP {' '.join(board_cards[:3])}]")
+                            elif street_name == "TURN" and len(board_cards) >= 4:
+                                lines.append(
+                                    f"[TURN {' '.join(board_cards[:3])} | {board_cards[3]}]"
+                                )
+                            elif street_name == "RIVER" and len(board_cards) >= 5:
+                                lines.append(
+                                    f"[RIVER {' '.join(board_cards[:4])} | {board_cards[4]}]"
+                                )
+                            else:
+                                lines.append(f"[{street_name}]")
+
+                        kind = act["kind"]
+                        if kind == "fold":
+                            verb = "folds"
+                        elif kind == "check":
+                            verb = "checks"
+                        elif kind == "call":
+                            verb = f"calls {act['chip_delta']}"
+                        elif kind == "bet":
+                            verb = f"bets {act['street_total']}"
+                        elif kind == "raise":
+                            verb = f"raises to {act['street_total']}"
+                        elif kind == "all_in":
+                            verb = f"all-in to {act['street_total']} (+{act['chip_delta']})"
+                        else:
+                            verb = f"{kind} {act['chip_delta']}"
+                        timeout_note = (
+                            " [TIMEOUT]"
+                            if act.get("source") == "shot_clock_timeout"
+                            else ""
+                        )
+                        lines.append(
+                            f"  {act['player_id']} (Seat {act['seat']}){timeout_note}: "
+                            f"{verb} (Pot: {act['pot_after']})"
+                        )
+                else:
+                    lines.append("[ALL-IN ON BLINDS/ANTES]")
+
+                lines.append("[SUMMARY]")
+                board_txt = " ".join(board_cards) if board_cards else "None"
+                lines.append(
+                    f"  Final Street: {hand['street']} | Board: [{board_txt}]"
+                )
+                if hand["contested_pot"] != hand["total_pot"]:
+                    lines.append(
+                        f"  Contested Pot: {hand['contested_pot']} "
+                        f"(Total Committed: {hand['total_pot']})"
+                    )
+                else:
+                    lines.append(f"  Contested Pot: {hand['contested_pot']}")
+
+                for s in hand["seats"]:
+                    if s["uncalled_return"] > 0:
+                        lines.append(
+                            f"  Uncalled Bet Returned: {s['player_id']} "
+                            f"(Seat {s['seat_idx']}) returned {s['uncalled_return']}"
+                        )
+                for s in hand["seats"]:
+                    if s["won_amount"] > 0:
+                        cat_suffix = (
+                            f" with {s['hand_category_label']}"
+                            if s["hand_category_label"]
+                            else ""
+                        )
+                        lines.append(
+                            f"  Winner: {s['player_id']} (Seat {s['seat_idx']}) "
+                            f"won {s['won_amount']}{cat_suffix}"
+                        )
+                for s in hand["seats"]:
+                    if s["in_hand"]:
+                        net = int(s["net_chips"])
+                        net_str = f"+{net}" if net > 0 else str(net)
+                        lines.append(
+                            f"  Net: {s['player_id']} (Seat {s['seat_idx']}) "
+                            f"{net_str} -> Stack {s['ending_stack']}"
+                        )
+                lines.append("")
+
+            return "\n".join(lines)
 
     def record_ui_event(
         self,
@@ -1007,7 +1397,11 @@ class PokerSession:
             effective_reset: int | Mapping[int, int] | None
             if reset_stacks is not None:
                 effective_reset = reset_stacks
-            elif self.engine.hand_in_progress or not self.carry_over_stacks:
+            elif (
+                self.engine.hand_in_progress
+                or self.game_over
+                or not self.carry_over_stacks
+            ):
                 effective_reset = self.starting_stack
             else:
                 effective_reset = self._prepare_rebuy_map_locked()
@@ -1079,6 +1473,8 @@ class PokerSession:
                     None if pos == 0 else solvent_indices[pos - 1]
                 )
 
+            self.game_over = False
+            self.table_winner = None
             self._begin_hand_locked(seed=seed, reset_stacks=effective_reset)
             return self.build_ground_truth()
 
@@ -1110,8 +1506,8 @@ class PokerSession:
             in_prog = eng.hand_in_progress
             is_showdown = (not in_prog) and (eng.street == Street.SHOWDOWN)
 
-            raw_pots = (
-                eng.live_pots() if (in_prog and eng.total_pot > 0) else eng.side_pots
+            won_by_seat, uncalled_by_seat, contested_pot, raw_pots = (
+                _compute_settlement_breakdown(eng)
             )
             pots_out = [
                 {"amount": p.amount, "eligible_seats": list(p.eligible_seats)}
@@ -1170,6 +1566,16 @@ class PokerSession:
                         "hand_category_label": cat_label,
                         "payout": (
                             eng.payouts.get(s.seat_idx)
+                            if (not in_prog and s.in_hand)
+                            else None
+                        ),
+                        "won_amount": (
+                            won_by_seat.get(s.seat_idx)
+                            if (not in_prog and s.in_hand)
+                            else None
+                        ),
+                        "uncalled_return": (
+                            uncalled_by_seat.get(s.seat_idx)
                             if (not in_prog and s.in_hand)
                             else None
                         ),
@@ -1245,12 +1651,18 @@ class PokerSession:
                 "hand_number": eng.hand_number,
                 "hand_in_progress": in_prog,
                 "hand_over": eng.hand_over,
+                "game_over": self.game_over,
+                "table_winner": (
+                    dict(self.table_winner) if self.table_winner is not None else None
+                ),
+                "completed_hands_count": len(self._completed_hands_history),
                 "street": {
                     "name": eng.street.name,
                     "index": int(eng.street),
                 },
                 "board": [_serialize_card(c) for c in eng.board],
                 "total_pot": eng.total_pot,
+                "contested_pot": contested_pot,
                 "current_street_bet": eng.current_street_bet,
                 "pots": pots_out,
                 "sb": eng.sb,
@@ -1267,6 +1679,14 @@ class PokerSession:
                 "action_history": list(self._hand_action_entries),
                 "payouts": (
                     {str(k): v for k, v in eng.payouts.items()} if not in_prog else {}
+                ),
+                "won_amounts": (
+                    {str(k): v for k, v in won_by_seat.items()} if not in_prog else {}
+                ),
+                "uncalled_returns": (
+                    {str(k): v for k, v in uncalled_by_seat.items() if v > 0}
+                    if not in_prog
+                    else {}
                 ),
                 "net_chips": (
                     {str(k): v for k, v in eng.net_chips.items()}
@@ -1297,8 +1717,8 @@ class PokerSession:
         with self._lock:
             eng = self.engine
             in_prog = eng.hand_in_progress
-            raw_pots = (
-                eng.live_pots() if (in_prog and eng.total_pot > 0) else eng.side_pots
+            won_by_seat, uncalled_by_seat, contested_pot, raw_pots = (
+                _compute_settlement_breakdown(eng)
             )
 
             seats_gt: list[dict[str, Any]] = []
@@ -1331,6 +1751,8 @@ class PokerSession:
                         "hand_score": score,
                         "hand_category": cat_name,
                         "payout": eng.payouts.get(s.seat_idx),
+                        "won_amount": won_by_seat.get(s.seat_idx),
+                        "uncalled_return": uncalled_by_seat.get(s.seat_idx),
                         "net_chips": eng.net_chips.get(s.seat_idx),
                         "reward_bb": eng.rewards_bb.get(s.seat_idx),
                     }
@@ -1343,6 +1765,11 @@ class PokerSession:
                 "seed": self._last_hand_seed,
                 "hand_number": eng.hand_number,
                 "hand_in_progress": in_prog,
+                "game_over": self.game_over,
+                "table_winner": (
+                    dict(self.table_winner) if self.table_winner is not None else None
+                ),
+                "completed_hands_count": len(self._completed_hands_history),
                 "street": {
                     "name": eng.street.name,
                     "index": int(eng.street),
@@ -1351,6 +1778,7 @@ class PokerSession:
                 "undealt_deck_remaining": eng._deck.remaining,
                 "undealt_deck": [card_to_str(c) for c in eng._deck.remaining_cards],
                 "total_pot": eng.total_pot,
+                "contested_pot": contested_pot,
                 "pots": [
                     {"amount": p.amount, "eligible_seats": list(p.eligible_seats)}
                     for p in raw_pots
@@ -1362,6 +1790,14 @@ class PokerSession:
                 "seats": seats_gt,
                 "action_history": list(self._hand_action_entries),
                 "payouts": {str(k): v for k, v in eng.payouts.items()},
+                "won_amounts": (
+                    {str(k): v for k, v in won_by_seat.items()} if not in_prog else {}
+                ),
+                "uncalled_returns": (
+                    {str(k): v for k, v in uncalled_by_seat.items() if v > 0}
+                    if not in_prog
+                    else {}
+                ),
                 "net_chips": {str(k): v for k, v in eng.net_chips.items()},
                 "rewards_bb": {str(k): float(v) for k, v in eng.rewards_bb.items()},
                 "telemetry_counters": self.telemetry.get_session_counters(

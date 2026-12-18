@@ -32,6 +32,7 @@
     shotClockAnchorPerfMs: 0,
     shotClockRemainingSnapshotMs: null,
     pendingAllInPayload: null,
+    winnerModalDismissedKey: null,
     lastBetRangeKey: null,
     lastHistoryCount: -1,
     busyRequest: false,
@@ -129,6 +130,14 @@
     dom.confirmAllinMessage = $("confirm-allin-message");
     dom.btnCancelAllin = $("btn-cancel-allin");
     dom.btnConfirmAllin = $("btn-confirm-allin");
+
+    dom.winnerModal = $("winner-modal");
+    dom.btnCloseWinnerModal = $("btn-close-winner-modal");
+    dom.winnerHeadline = $("winner-headline");
+    dom.winnerDetails = $("winner-details");
+    dom.winnerModalError = $("winner-modal-error");
+    dom.btnDownloadHistory = $("btn-download-history");
+    dom.btnRefreshGame = $("btn-refresh-game");
   }
 
   function formatAmount(chips, bb) {
@@ -266,6 +275,12 @@
     }
 
     state.clientState = nextState;
+    if (nextState.game_over && state.autoplayActive) {
+      stopAutoplay();
+    }
+    if (!nextState.game_over) {
+      state.winnerModalDismissedKey = null;
+    }
     if (typeof nextState.shot_clock_remaining_ms === "number") {
       state.shotClockRemainingSnapshotMs = nextState.shot_clock_remaining_ms;
       state.shotClockAnchorPerfMs = performance.now();
@@ -339,11 +354,23 @@
     dom.unitsLabel.textContent = state.unitMode === "bb" ? "BB" : "Chips";
   }
 
+  function seatWonAmount(s) {
+    return s && s.won_amount !== undefined && s.won_amount !== null
+      ? s.won_amount
+      : (s && s.payout) || 0;
+  }
+
   function renderBoardAndPot(cs) {
-    dom.potAmount.textContent = formatAmount(cs.total_pot, cs.bb);
+    const displayPot =
+      !cs.hand_in_progress &&
+      cs.contested_pot !== undefined &&
+      cs.contested_pot !== null
+        ? cs.contested_pot
+        : cs.total_pot;
+    dom.potAmount.textContent = formatAmount(displayPot, cs.bb);
     dom.potSub.textContent = state.unitMode === "bb"
-      ? `${Number(cs.total_pot).toLocaleString("en-US")} chips`
-      : formatBbSub(cs.total_pot, cs.bb);
+      ? `${Number(displayPot).toLocaleString("en-US")} chips`
+      : formatBbSub(displayPot, cs.bb);
 
     dom.sidePots.innerHTML = "";
     if (Array.isArray(cs.pots) && cs.pots.length > 1) {
@@ -369,12 +396,12 @@
     }
 
     if (!cs.hand_in_progress && cs.hand_over) {
-      const winners = (cs.seats || []).filter((s) => s.payout && s.payout > 0);
+      const winners = (cs.seats || []).filter((s) => seatWonAmount(s) > 0);
       if (winners.length > 0) {
         const summary = winners
           .map((w) => {
             const cat = w.hand_category_label ? ` (${w.hand_category_label})` : "";
-            return `${w.player_id} wins ${formatAmount(w.payout, cs.bb)}${cat}`;
+            return `${w.player_id} wins ${formatAmount(seatWonAmount(w), cs.bb)}${cat}`;
           })
           .join(" • ");
         dom.handResultText.textContent = summary;
@@ -422,7 +449,7 @@
       if (seat.is_human) node.classList.add("is-human");
       if (seat.is_actor) node.classList.add("is-actor");
       if (seat.folded) node.classList.add("is-folded");
-      if (!cs.hand_in_progress && seat.payout && seat.payout > 0) {
+      if (!cs.hand_in_progress && seatWonAmount(seat) > 0) {
         node.classList.add("is-winner");
       }
       node.style.left = `${xPct.toFixed(2)}%`;
@@ -484,10 +511,10 @@
       box.appendChild(stackEl);
 
       // Status tags
-      if (!cs.hand_in_progress && seat.payout && seat.payout > 0) {
+      if (!cs.hand_in_progress && seatWonAmount(seat) > 0) {
         const winTag = document.createElement("div");
         winTag.className = "seat-status-tag tag-payout";
-        winTag.textContent = `+${formatAmount(seat.payout, cs.bb)}`;
+        winTag.textContent = `+${formatAmount(seatWonAmount(seat), cs.bb)}`;
         box.appendChild(winTag);
       }
       if (seat.hand_category_label) {
@@ -609,8 +636,19 @@
     // Next hand button & status
     if (!cs.hand_in_progress) {
       dom.btnNextHand.classList.remove("hidden");
-      setStatusMessage(cs.last_timeout_applied ? "Hand ended (Shot-Clock Timeout)" : "Hand Complete");
+      if (cs.game_over) {
+        dom.btnNextHand.textContent = "Table Results / New Game";
+        const tw = cs.table_winner;
+        const champLabel = tw ? (tw.is_human ? "Hero" : tw.player_id) : "Winner";
+        setStatusMessage(`Table Complete \u2014 ${champLabel} Wins!`);
+      } else {
+        dom.btnNextHand.textContent = "Next Hand";
+        setStatusMessage(
+          cs.last_timeout_applied ? "Hand ended (Shot-Clock Timeout)" : "Hand Complete"
+        );
+      }
     } else {
+      dom.btnNextHand.textContent = "Next Hand";
       dom.btnNextHand.classList.add("hidden");
       if (isHumanTurn) {
         setStatusMessage("Your Turn");
@@ -659,7 +697,11 @@
     updateShotClockLoop(false);
 
     dom.toggleRevealCards.checked = Boolean(cs.reveal_all_cards);
-    dom.btnStepTurn.disabled = !cs.hand_in_progress;
+    dom.btnStepTurn.disabled = !cs.hand_in_progress || Boolean(cs.game_over);
+    dom.btnAutoplay.disabled = Boolean(cs.game_over);
+    dom.btnSpectatorNextHand.textContent = cs.game_over
+      ? "Table Results / New Game"
+      : "Next Hand";
     dom.btnSpectatorNextHand.classList.toggle("hidden", cs.hand_in_progress);
     dom.btnAutoplay.textContent = state.autoplayActive ? "Autoplay: Pause" : "Autoplay: Play";
   }
@@ -780,6 +822,76 @@
     }
   }
 
+  function computeWinnerKey(cs) {
+    if (!cs || !cs.game_over || !cs.table_winner) return null;
+    const tw = cs.table_winner;
+    return `${cs.session_id}:${tw.total_hands}:${tw.seat_idx}`;
+  }
+
+  function renderWinnerModal(cs) {
+    if (!cs || !cs.game_over || !cs.table_winner) {
+      dom.winnerModal.classList.add("hidden");
+      return;
+    }
+
+    const tw = cs.table_winner;
+    dom.winnerHeadline.textContent = tw.is_human
+      ? "Hero Wins the Table!"
+      : `${tw.player_id} Wins the Table!`;
+
+    dom.winnerDetails.innerHTML = "";
+    const statsRow = document.createElement("div");
+    statsRow.className = "winner-stats-row";
+
+    const handsCard = document.createElement("div");
+    handsCard.className = "winner-stat-card";
+    const handsLbl = document.createElement("span");
+    handsLbl.className = "winner-stat-label";
+    handsLbl.textContent = "Hands Played";
+    const handsVal = document.createElement("span");
+    handsVal.className = "winner-stat-value";
+    handsVal.textContent = `Completed in ${tw.total_hands} hands`;
+    handsCard.appendChild(handsLbl);
+    handsCard.appendChild(handsVal);
+
+    const stackCard = document.createElement("div");
+    stackCard.className = "winner-stat-card";
+    const stackLbl = document.createElement("span");
+    stackLbl.className = "winner-stat-label";
+    stackLbl.textContent = "Final Stack";
+    const stackVal = document.createElement("span");
+    stackVal.className = "winner-stat-value";
+    stackVal.textContent = formatAmount(tw.final_stack, cs.bb);
+    stackCard.appendChild(stackLbl);
+    stackCard.appendChild(stackVal);
+
+    statsRow.appendChild(handsCard);
+    statsRow.appendChild(stackCard);
+    dom.winnerDetails.appendChild(statsRow);
+
+    if (tw.hero_eliminated_hand && !tw.is_human) {
+      const elimNote = document.createElement("div");
+      elimNote.className = "winner-elimination-note";
+      const simCount = tw.simulated_bot_hands || 0;
+      elimNote.textContent = `You were eliminated on Hand #${tw.hero_eliminated_hand} \u2022 ${simCount} remaining bot hands simulated`;
+      dom.winnerDetails.appendChild(elimNote);
+    }
+
+    const key = computeWinnerKey(cs);
+    if (key && state.winnerModalDismissedKey !== key) {
+      dom.winnerModalError.classList.add("hidden");
+      dom.winnerModal.classList.remove("hidden");
+    }
+  }
+
+  function dismissWinnerModal() {
+    const key = computeWinnerKey(state.clientState);
+    if (key) {
+      state.winnerModalDismissedKey = key;
+    }
+    dom.winnerModal.classList.add("hidden");
+  }
+
   function renderAll() {
     const cs = state.clientState;
     if (!cs) return;
@@ -789,6 +901,7 @@
     renderActionControls(cs);
     renderSpectatorHud(cs);
     renderHistory(cs);
+    renderWinnerModal(cs);
   }
 
   async function refreshState() {
@@ -891,6 +1004,12 @@
 
   async function handleNextHand() {
     if (!state.sessionId || !state.seatToken || state.busyRequest) return;
+    if (state.clientState && state.clientState.game_over) {
+      state.winnerModalDismissedKey = null;
+      renderWinnerModal(state.clientState);
+      dom.winnerModal.classList.remove("hidden");
+      return;
+    }
     state.busyRequest = true;
     try {
       const res = await apiRequest(
@@ -902,6 +1021,70 @@
       }
     } catch (err) {
       setStatusMessage(err.message || "Unable to start next hand", true);
+    } finally {
+      state.busyRequest = false;
+    }
+  }
+
+  async function handleDownloadHandHistory() {
+    if (!state.sessionId || !state.seatToken || state.busyRequest) return;
+    dom.winnerModalError.classList.add("hidden");
+    state.busyRequest = true;
+    try {
+      const resp = await fetch(
+        `/api/sessions/${encodeURIComponent(state.sessionId)}/hand_history?format=txt`,
+        {
+          method: "GET",
+          headers: { "X-Seat-Token": state.seatToken },
+        }
+      );
+      if (!resp.ok) {
+        throw new Error(`Download failed (HTTP ${resp.status})`);
+      }
+      const text = await resp.text();
+      const cs = state.clientState;
+      const totalHands =
+        (cs && cs.table_winner && cs.table_winner.total_hands) ||
+        (cs && cs.completed_hands_count) ||
+        (cs && cs.hand_number) ||
+        0;
+      const filename = `pokerguac_hands_${state.sessionId.slice(0, 8)}_${totalHands}hands.txt`;
+      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+      dom.winnerModalError.textContent = err.message || "Failed to download hand history";
+      dom.winnerModalError.classList.remove("hidden");
+    } finally {
+      state.busyRequest = false;
+    }
+  }
+
+  async function handleRefreshGame() {
+    if (!state.sessionId || !state.seatToken || state.busyRequest) return;
+    dom.winnerModalError.classList.add("hidden");
+    state.busyRequest = true;
+    try {
+      const res = await apiRequest(
+        `/api/sessions/${encodeURIComponent(state.sessionId)}/restart`,
+        { method: "POST" }
+      );
+      dom.winnerModal.classList.add("hidden");
+      state.winnerModalDismissedKey = null;
+      state.lastBetRangeKey = null;
+      state.lastHistoryCount = -1;
+      if (res && res.state) {
+        applyClientState(res.state);
+      }
+    } catch (err) {
+      dom.winnerModalError.textContent = err.message || "Failed to restart game";
+      dom.winnerModalError.classList.remove("hidden");
     } finally {
       state.busyRequest = false;
     }
@@ -939,18 +1122,29 @@
 
   async function autoplayTick() {
     if (!state.autoplayActive || !state.clientState) return;
+    if (state.clientState.game_over) {
+      stopAutoplay();
+      return;
+    }
     if (state.clientState.hand_in_progress) {
       await handleSpectatorStep();
     } else {
       await handleNextHand();
     }
-    if (!state.autoplayActive) return;
+    if (!state.autoplayActive || (state.clientState && state.clientState.game_over)) {
+      stopAutoplay();
+      return;
+    }
     const delay = Number(dom.autoplaySpeed.value) || 500;
     const waitMs = state.clientState && !state.clientState.hand_in_progress ? Math.max(delay, 900) : delay;
     state.autoplayTimer = setTimeout(autoplayTick, waitMs);
   }
 
   function toggleAutoplay() {
+    if (state.clientState && state.clientState.game_over) {
+      stopAutoplay();
+      return;
+    }
     if (state.autoplayActive) {
       stopAutoplay();
     } else {
@@ -991,8 +1185,10 @@
     });
     state.sessionId = res.session_id;
     state.seatToken = res.seat_token;
+    state.winnerModalDismissedKey = null;
     state.lastBetRangeKey = null;
     state.lastHistoryCount = -1;
+    dom.winnerModal.classList.add("hidden");
     applyClientState(res.state);
     connectWebSocket();
   }
@@ -1228,10 +1424,23 @@
       });
     });
 
+    // Winner modal actions
+    dom.btnCloseWinnerModal.addEventListener("click", dismissWinnerModal);
+    dom.btnDownloadHistory.addEventListener("click", handleDownloadHandHistory);
+    dom.btnRefreshGame.addEventListener("click", handleRefreshGame);
+
     // Keyboard hotkeys
     document.addEventListener("keydown", (ev) => {
+      if (!dom.winnerModal.classList.contains("hidden")) {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          dismissWinnerModal();
+        }
+        return;
+      }
+
       const cs = state.clientState;
-      if (!cs || cs.mode === "spectator") return;
+      if (!cs || cs.game_over || cs.mode === "spectator") return;
       if (!cs.benchmark_settings || !cs.benchmark_settings.hotkeys_enabled) return;
       if (!dom.newTableModal.classList.contains("hidden")) return;
       if (!dom.confirmAllinModal.classList.contains("hidden")) return;

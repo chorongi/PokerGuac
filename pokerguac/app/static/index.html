@@ -301,6 +301,32 @@
     </div>
   </div>
 
+  <!-- Table Winner / Freezeout Complete Modal -->
+  <div id="winner-modal" class="modal-backdrop hidden" data-testid="winner-modal">
+    <div class="modal-card winner-modal-card" role="dialog" aria-modal="true" aria-labelledby="winner-modal-title">
+      <div class="modal-header winner-modal-header">
+        <h2 id="winner-modal-title">Table Freezeout Complete</h2>
+        <button type="button" id="btn-close-winner-modal" class="modal-close" data-testid="btn-close-winner-modal" title="Close to inspect table">&times;</button>
+      </div>
+      <div class="modal-body winner-modal-body">
+        <div class="winner-banner">
+          <div class="winner-trophy-badge" aria-hidden="true">&#9813;</div>
+          <h3 id="winner-headline" class="winner-headline" data-testid="winner-headline">Hero Wins the Table!</h3>
+        </div>
+        <div id="winner-details" class="winner-details" data-testid="winner-details"></div>
+        <div id="winner-modal-error" class="modal-error hidden" data-testid="winner-modal-error"></div>
+        <div class="modal-footer winner-modal-footer">
+          <button type="button" id="btn-download-history" class="act-btn act-download-history" data-testid="btn-download-history">
+            Download Full Hand History
+          </button>
+          <button type="button" id="btn-refresh-game" class="act-btn act-refresh-game" data-testid="btn-refresh-game">
+            Refresh Game
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
 </body>
 </html>
