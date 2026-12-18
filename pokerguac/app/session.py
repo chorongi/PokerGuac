@@ -26,7 +26,13 @@ from pokerguac.core.cards import (
     hand_category,
 )
 from pokerguac.core.engine import PokerEngine
-from pokerguac.core.pots import DEFAULT_ANTE, DEFAULT_BB, DEFAULT_SB, DEFAULT_STARTING_STACK
+from pokerguac.core.pots import (
+    DEFAULT_ANTE,
+    DEFAULT_BB,
+    DEFAULT_SB,
+    DEFAULT_STARTING_STACK,
+    SidePot,
+)
 from pokerguac.core.state import (
     MAX_SEATS,
     MIN_SEATS,
@@ -72,6 +78,55 @@ def _serialize_card(card: int) -> dict[str, str]:
         "suit": code[1],
         "asset": f"/assets/poker_deck/{card_asset_name(card)}",
     }
+
+
+def _compute_settlement_breakdown(
+    eng: PokerEngine,
+) -> tuple[dict[int, int], dict[int, int], int, list[SidePot]]:
+    """Separate contested pot winnings from uncalled excess bet refunds at hand completion."""
+    if eng.hand_in_progress or eng.hand_number == 0:
+        live = eng.live_pots() if (eng.hand_in_progress and eng.total_pot > 0) else []
+        return {}, {}, eng.total_pot, live
+
+    uncalled_by_seat: dict[int, int] = {}
+    won_by_seat: dict[int, int] = {}
+    for s in eng.seats:
+        if not s.in_hand:
+            continue
+        max_other = max(
+            (o.total_committed for o in eng.seats if o.seat_idx != s.seat_idx),
+            default=0,
+        )
+        uncalled = max(0, s.total_committed - max_other)
+        raw_payout = eng.payouts.get(s.seat_idx, 0)
+        won = max(0, raw_payout - uncalled)
+        uncalled_by_seat[s.seat_idx] = uncalled
+        won_by_seat[s.seat_idx] = won
+
+    total_uncalled = sum(uncalled_by_seat.values())
+    contested_pot = max(0, eng.total_pot - total_uncalled)
+
+    contested_pots = list(eng.side_pots)
+    if total_uncalled > 0 and contested_pots:
+        uncalled_seats = [
+            (seat_idx, amt)
+            for seat_idx, amt in uncalled_by_seat.items()
+            if amt > 0
+        ]
+        if len(uncalled_seats) == 1:
+            u_seat, u_amt = uncalled_seats[0]
+            last_pot = contested_pots[-1]
+            if last_pot.eligible_seats == (u_seat,):
+                remaining = last_pot.amount - u_amt
+                if remaining > 0:
+                    contested_pots[-1] = SidePot(
+                        amount=remaining,
+                        eligible_seats=last_pot.eligible_seats,
+                    )
+                else:
+                    contested_pots.pop()
+
+    return won_by_seat, uncalled_by_seat, contested_pot, contested_pots
 
 
 def list_available_bots(config: AppConfig) -> list[dict[str, Any]]:
@@ -1005,8 +1060,8 @@ class PokerSession:
             in_prog = eng.hand_in_progress
             is_showdown = (not in_prog) and (eng.street == Street.SHOWDOWN)
 
-            raw_pots = (
-                eng.live_pots() if (in_prog and eng.total_pot > 0) else eng.side_pots
+            won_by_seat, uncalled_by_seat, contested_pot, raw_pots = (
+                _compute_settlement_breakdown(eng)
             )
             pots_out = [
                 {"amount": p.amount, "eligible_seats": list(p.eligible_seats)}
@@ -1065,6 +1120,16 @@ class PokerSession:
                         "hand_category_label": cat_label,
                         "payout": (
                             eng.payouts.get(s.seat_idx)
+                            if (not in_prog and s.in_hand)
+                            else None
+                        ),
+                        "won_amount": (
+                            won_by_seat.get(s.seat_idx)
+                            if (not in_prog and s.in_hand)
+                            else None
+                        ),
+                        "uncalled_return": (
+                            uncalled_by_seat.get(s.seat_idx)
                             if (not in_prog and s.in_hand)
                             else None
                         ),
@@ -1146,6 +1211,7 @@ class PokerSession:
                 },
                 "board": [_serialize_card(c) for c in eng.board],
                 "total_pot": eng.total_pot,
+                "contested_pot": contested_pot,
                 "current_street_bet": eng.current_street_bet,
                 "pots": pots_out,
                 "sb": eng.sb,
@@ -1162,6 +1228,14 @@ class PokerSession:
                 "action_history": list(self._hand_action_entries),
                 "payouts": (
                     {str(k): v for k, v in eng.payouts.items()} if not in_prog else {}
+                ),
+                "won_amounts": (
+                    {str(k): v for k, v in won_by_seat.items()} if not in_prog else {}
+                ),
+                "uncalled_returns": (
+                    {str(k): v for k, v in uncalled_by_seat.items() if v > 0}
+                    if not in_prog
+                    else {}
                 ),
                 "net_chips": (
                     {str(k): v for k, v in eng.net_chips.items()}
@@ -1192,8 +1266,8 @@ class PokerSession:
         with self._lock:
             eng = self.engine
             in_prog = eng.hand_in_progress
-            raw_pots = (
-                eng.live_pots() if (in_prog and eng.total_pot > 0) else eng.side_pots
+            won_by_seat, uncalled_by_seat, contested_pot, raw_pots = (
+                _compute_settlement_breakdown(eng)
             )
 
             seats_gt: list[dict[str, Any]] = []
@@ -1226,6 +1300,8 @@ class PokerSession:
                         "hand_score": score,
                         "hand_category": cat_name,
                         "payout": eng.payouts.get(s.seat_idx),
+                        "won_amount": won_by_seat.get(s.seat_idx),
+                        "uncalled_return": uncalled_by_seat.get(s.seat_idx),
                         "net_chips": eng.net_chips.get(s.seat_idx),
                         "reward_bb": eng.rewards_bb.get(s.seat_idx),
                     }
@@ -1246,6 +1322,7 @@ class PokerSession:
                 "undealt_deck_remaining": eng._deck.remaining,
                 "undealt_deck": [card_to_str(c) for c in eng._deck.remaining_cards],
                 "total_pot": eng.total_pot,
+                "contested_pot": contested_pot,
                 "pots": [
                     {"amount": p.amount, "eligible_seats": list(p.eligible_seats)}
                     for p in raw_pots
@@ -1257,6 +1334,14 @@ class PokerSession:
                 "seats": seats_gt,
                 "action_history": list(self._hand_action_entries),
                 "payouts": {str(k): v for k, v in eng.payouts.items()},
+                "won_amounts": (
+                    {str(k): v for k, v in won_by_seat.items()} if not in_prog else {}
+                ),
+                "uncalled_returns": (
+                    {str(k): v for k, v in uncalled_by_seat.items() if v > 0}
+                    if not in_prog
+                    else {}
+                ),
                 "net_chips": {str(k): v for k, v in eng.net_chips.items()},
                 "rewards_bb": {str(k): float(v) for k, v in eng.rewards_bb.items()},
                 "telemetry_counters": self.telemetry.get_session_counters(

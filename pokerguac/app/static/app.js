@@ -339,11 +339,23 @@
     dom.unitsLabel.textContent = state.unitMode === "bb" ? "BB" : "Chips";
   }
 
+  function seatWonAmount(s) {
+    return s && s.won_amount !== undefined && s.won_amount !== null
+      ? s.won_amount
+      : (s && s.payout) || 0;
+  }
+
   function renderBoardAndPot(cs) {
-    dom.potAmount.textContent = formatAmount(cs.total_pot, cs.bb);
+    const displayPot =
+      !cs.hand_in_progress &&
+      cs.contested_pot !== undefined &&
+      cs.contested_pot !== null
+        ? cs.contested_pot
+        : cs.total_pot;
+    dom.potAmount.textContent = formatAmount(displayPot, cs.bb);
     dom.potSub.textContent = state.unitMode === "bb"
-      ? `${Number(cs.total_pot).toLocaleString("en-US")} chips`
-      : formatBbSub(cs.total_pot, cs.bb);
+      ? `${Number(displayPot).toLocaleString("en-US")} chips`
+      : formatBbSub(displayPot, cs.bb);
 
     dom.sidePots.innerHTML = "";
     if (Array.isArray(cs.pots) && cs.pots.length > 1) {
@@ -369,12 +381,12 @@
     }
 
     if (!cs.hand_in_progress && cs.hand_over) {
-      const winners = (cs.seats || []).filter((s) => s.payout && s.payout > 0);
+      const winners = (cs.seats || []).filter((s) => seatWonAmount(s) > 0);
       if (winners.length > 0) {
         const summary = winners
           .map((w) => {
             const cat = w.hand_category_label ? ` (${w.hand_category_label})` : "";
-            return `${w.player_id} wins ${formatAmount(w.payout, cs.bb)}${cat}`;
+            return `${w.player_id} wins ${formatAmount(seatWonAmount(w), cs.bb)}${cat}`;
           })
           .join(" • ");
         dom.handResultText.textContent = summary;
@@ -422,7 +434,7 @@
       if (seat.is_human) node.classList.add("is-human");
       if (seat.is_actor) node.classList.add("is-actor");
       if (seat.folded) node.classList.add("is-folded");
-      if (!cs.hand_in_progress && seat.payout && seat.payout > 0) {
+      if (!cs.hand_in_progress && seatWonAmount(seat) > 0) {
         node.classList.add("is-winner");
       }
       node.style.left = `${xPct.toFixed(2)}%`;
@@ -484,10 +496,10 @@
       box.appendChild(stackEl);
 
       // Status tags
-      if (!cs.hand_in_progress && seat.payout && seat.payout > 0) {
+      if (!cs.hand_in_progress && seatWonAmount(seat) > 0) {
         const winTag = document.createElement("div");
         winTag.className = "seat-status-tag tag-payout";
-        winTag.textContent = `+${formatAmount(seat.payout, cs.bb)}`;
+        winTag.textContent = `+${formatAmount(seatWonAmount(seat), cs.bb)}`;
         box.appendChild(winTag);
       }
       if (seat.hand_category_label) {

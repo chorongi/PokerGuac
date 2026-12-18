@@ -20,8 +20,8 @@ from pokerguac.app import (
     list_available_bots,
 )
 from pokerguac.app.server import STATIC_DIR
-from pokerguac.core.cards import card_from_str, card_to_pretty
-from pokerguac.core.state import PokerAction
+from pokerguac.core.cards import card_from_str, card_to_pretty, cards_from_str
+from pokerguac.core.state import PokerAction, RawAction
 
 _FORBIDDEN_EXTERNAL_RE = re.compile(
     r"(?:https?://|localhost|127\.0\.0\.1)",
@@ -1054,4 +1054,225 @@ def test_api_bots_includes_nit_and_sessions_execute_cleanly(tmp_path: Path) -> N
         steps += 1
         assert steps < 30
     assert bench_state["hand_over"] is True
+
+
+def _configure_exact_deal(
+    eng: Any,
+    hole_cards_by_seat: dict[int, str],
+    board_str: str,
+) -> None:
+    """Assign exact hole cards and upcoming 5-card board on ``eng`` preflop."""
+    hole_flat: list[int] = []
+    for seat_idx, cards_txt in hole_cards_by_seat.items():
+        c0, c1 = cards_from_str(cards_txt)
+        eng.seats[seat_idx].hole_cards = (c0, c1)
+        hole_flat.extend((c0, c1))
+    board_cards = cards_from_str(board_str)
+    used = set(hole_flat) | set(board_cards)
+    assert len(used) == len(hole_flat) + len(board_cards)
+    remaining = [c for c in range(52) if c not in used]
+    eng._deck._cards = hole_flat + board_cards + remaining
+    eng._deck._pos = len(hole_flat)
+
+
+def test_settlement_breakdown_uncalled_fold_win_and_showdown_overbet(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="settle-admin")
+    app = create_app(cfg)
+    client = TestClient(app)
+    mgr = app.state.session_manager
+
+    # Case 1a: Flop all-in fold-win (pot 600, shove 9,700 -> total 10,000, villain folds)
+    c1 = client.post(
+        "/api/sessions",
+        json={
+            "mode": "spectator",
+            "num_players": 2,
+            "bot_types": ["calling_station", "calling_station"],
+            "starting_stack": 10_000,
+            "sb": 50,
+            "bb": 100,
+            "seed": 1,
+        },
+    ).json()
+    sid1 = c1["session_id"]
+    tok1 = c1["seat_token"]
+    sess1 = mgr.get_session(sid1)
+    eng1 = sess1.engine
+    eng1.button_seat = None
+    eng1.start_hand(seed=1, reset_stacks=10_000)
+
+    # Mid-hand sanity check: contested_pot matches total_pot and won/uncalled are empty/None
+    mid_cs = client.get(
+        f"/api/sessions/{sid1}/state",
+        headers={"X-Seat-Token": tok1},
+    ).json()
+    assert mid_cs["hand_in_progress"] is True
+    assert mid_cs["contested_pot"] == mid_cs["total_pot"]
+    assert mid_cs["won_amounts"] == {}
+    assert mid_cs["uncalled_returns"] == {}
+    assert mid_cs["seats"][0]["won_amount"] is None
+    assert mid_cs["seats"][0]["uncalled_return"] is None
+
+    eng1.step_raw(RawAction("raise_to", 300))
+    eng1.step_raw(RawAction("check_call"))
+    eng1.step_raw(RawAction("check_call"))
+    eng1.step_raw(RawAction("raise_to", 9_700))
+    eng1.step_raw(RawAction("fold"))
+
+    cs1 = client.get(f"/api/sessions/{sid1}/state", headers={"X-Seat-Token": tok1}).json()
+    gt1 = client.get(
+        f"/api/admin/sessions/{sid1}/ground_truth",
+        headers={"X-Admin-Token": "settle-admin"},
+    ).json()
+    for payload in (cs1, gt1):
+        assert payload["total_pot"] == 10_300
+        assert payload["contested_pot"] == 600
+        assert payload["payouts"] == {"0": 10_300, "1": 0}
+        assert payload["won_amounts"] == {"0": 600, "1": 0}
+        assert payload["uncalled_returns"] == {"0": 9_700}
+        assert payload["seats"][0]["payout"] == 10_300
+        assert payload["seats"][0]["uncalled_return"] == 9_700
+        assert payload["seats"][0]["won_amount"] == 600
+        assert payload["seats"][1]["payout"] == 0
+        assert payload["seats"][1]["uncalled_return"] == 0
+        assert payload["seats"][1]["won_amount"] == 0
+        assert payload["pots"] == [{"amount": 600, "eligible_seats": [0]}]
+
+    # Case 1b: Preflop open-shove 10,000 over 50/100 blinds where everyone folds
+    c1b = client.post(
+        "/api/sessions",
+        json={
+            "mode": "spectator",
+            "num_players": 3,
+            "bot_types": ["calling_station", "calling_station", "calling_station"],
+            "starting_stack": 10_000,
+            "sb": 50,
+            "bb": 100,
+            "seed": 2,
+        },
+    ).json()
+    sid1b = c1b["session_id"]
+    tok1b = c1b["seat_token"]
+    eng1b = mgr.get_session(sid1b).engine
+    eng1b.button_seat = None
+    eng1b.start_hand(seed=2, reset_stacks=10_000)
+    eng1b.step_raw(RawAction("raise_to", 10_000))
+    eng1b.step_raw(RawAction("fold"))
+    eng1b.step_raw(RawAction("fold"))
+
+    cs1b = client.get(f"/api/sessions/{sid1b}/state", headers={"X-Seat-Token": tok1b}).json()
+    assert cs1b["total_pot"] == 10_150
+    assert cs1b["contested_pot"] == 250
+    assert cs1b["seats"][0]["payout"] == 10_150
+    assert cs1b["seats"][0]["uncalled_return"] == 9_900
+    assert cs1b["seats"][0]["won_amount"] == 250
+    assert cs1b["pots"] == [{"amount": 250, "eligible_seats": [0]}]
+
+    # Case 2: Showdown cover overbet (Hand #103 regression)
+    # Seat 0 (10,817), Seat 1 (5,000 -> SB 50 fold), Seat 3 (21,784 -> raises river to 18,784, loses showdown)
+    c2 = client.post(
+        "/api/sessions",
+        json={
+            "mode": "play",
+            "num_players": 3,
+            "max_seats": 9,
+            "human_seat": 3,
+            "bot_types": ["calling_station", "calling_station"],
+            "starting_stack": 10_000,
+            "sb": 50,
+            "bb": 100,
+            "seed": 3,
+        },
+    ).json()
+    sid2 = c2["session_id"]
+    tok2 = c2["seat_token"]
+    eng2 = mgr.get_session(sid2).engine
+    eng2.button_seat = None
+    eng2.start_hand(seed=3, reset_stacks={0: 10_817, 1: 5_000, 3: 21_784})
+    _configure_exact_deal(
+        eng2,
+        hole_cards_by_seat={0: "Qc Qd", 1: "4h 9s", 3: "7h 8s"},
+        board_str="2c 7c 2s 2d Kh",
+    )
+    eng2.step_raw(RawAction("raise_to", 2_323))
+    eng2.step_raw(RawAction("fold"))
+    eng2.step_raw(RawAction("check_call"))
+    eng2.step_raw(RawAction("check_call"))
+    eng2.step_raw(RawAction("check_call"))
+    eng2.step_raw(RawAction("check_call"))
+    eng2.step_raw(RawAction("check_call"))
+    eng2.step_raw(RawAction("raise_to", 18_784))
+    eng2.step_raw(RawAction("check_call"))
+
+    cs2 = client.get(f"/api/sessions/{sid2}/state", headers={"X-Seat-Token": tok2}).json()
+    gt2 = client.get(
+        f"/api/admin/sessions/{sid2}/ground_truth",
+        headers={"X-Admin-Token": "settle-admin"},
+    ).json()
+    for payload in (cs2, gt2):
+        assert payload["total_pot"] == 31_974
+        assert payload["contested_pot"] == 21_684
+        assert payload["payouts"] == {"0": 21_684, "1": 0, "3": 10_290}
+        assert payload["won_amounts"] == {"0": 21_684, "1": 0, "3": 0}
+        assert payload["uncalled_returns"] == {"3": 10_290}
+        assert payload["seats"][0]["won_amount"] == 21_684
+        assert payload["seats"][0]["uncalled_return"] == 0
+        assert payload["seats"][3]["payout"] == 10_290
+        assert payload["seats"][3]["uncalled_return"] == 10_290
+        assert payload["seats"][3]["won_amount"] == 0
+        assert payload["pots"] == [{"amount": 21_684, "eligible_seats": [0, 3]}]
+
+    # Case 3: 3-way folded middle commitment
+    # Seat 0 all-in 5,000 (wins), Seat 1 committed 8,000 and folded, Seat 2 committed 20,000 (loses)
+    c3 = client.post(
+        "/api/sessions",
+        json={
+            "mode": "spectator",
+            "num_players": 3,
+            "bot_types": ["calling_station", "calling_station", "calling_station"],
+            "starting_stack": 10_000,
+            "sb": 50,
+            "bb": 100,
+            "seed": 4,
+        },
+    ).json()
+    sid3 = c3["session_id"]
+    tok3 = c3["seat_token"]
+    eng3 = mgr.get_session(sid3).engine
+    eng3.button_seat = None
+    eng3.start_hand(seed=4, reset_stacks={0: 5_000, 1: 20_000, 2: 20_000})
+    _configure_exact_deal(
+        eng3,
+        hole_cards_by_seat={0: "As Ah", 1: "4c 9d", 2: "Ks Kd"},
+        board_str="2c 7h Jd 8s 3c",
+    )
+    eng3.step_raw(RawAction("raise_to", 5_000))
+    eng3.step_raw(RawAction("check_call"))
+    eng3.step_raw(RawAction("check_call"))
+    eng3.step_raw(RawAction("raise_to", 3_000))
+    eng3.step_raw(RawAction("raise_to", 15_000))
+    eng3.step_raw(RawAction("fold"))
+
+    cs3 = client.get(f"/api/sessions/{sid3}/state", headers={"X-Seat-Token": tok3}).json()
+    gt3 = client.get(
+        f"/api/admin/sessions/{sid3}/ground_truth",
+        headers={"X-Admin-Token": "settle-admin"},
+    ).json()
+    for payload in (cs3, gt3):
+        assert payload["total_pot"] == 33_000
+        assert payload["contested_pot"] == 21_000
+        assert payload["payouts"] == {"0": 15_000, "1": 0, "2": 18_000}
+        assert payload["won_amounts"] == {"0": 15_000, "1": 0, "2": 6_000}
+        assert payload["uncalled_returns"] == {"2": 12_000}
+        assert payload["seats"][0]["won_amount"] == 15_000
+        assert payload["seats"][0]["uncalled_return"] == 0
+        assert payload["seats"][2]["payout"] == 18_000
+        assert payload["seats"][2]["uncalled_return"] == 12_000
+        assert payload["seats"][2]["won_amount"] == 6_000
+        assert payload["pots"] == [
+            {"amount": 15_000, "eligible_seats": [0, 2]},
+            {"amount": 6_000, "eligible_seats": [2]},
+        ]
 
