@@ -1163,3 +1163,127 @@ body {
   font-size: 13px;
   color: var(--text-main);
 }
+
+/* Table Winner / Freezeout Modal */
+.winner-modal-card {
+  width: 500px;
+  max-width: calc(100vw - 24px);
+  border: 1px solid rgba(245, 185, 66, 0.55);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.82), 0 0 0 1px rgba(16, 185, 129, 0.2);
+}
+
+.winner-modal-header {
+  background: linear-gradient(90deg, #13211c 0%, #1d1a10 100%);
+  border-bottom: 1px solid rgba(245, 185, 66, 0.35);
+}
+
+.winner-modal-header h2 {
+  color: #fde68a;
+  letter-spacing: 0.3px;
+}
+
+.winner-modal-body {
+  padding: 16px 18px 18px;
+}
+
+.winner-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 12px;
+  border-radius: 10px;
+  background: radial-gradient(ellipse at 50% 0%, rgba(245, 185, 66, 0.2) 0%, rgba(16, 185, 129, 0.12) 58%, rgba(15, 23, 34, 0.92) 100%);
+  border: 1px solid rgba(245, 185, 66, 0.42);
+  text-align: center;
+}
+
+.winner-trophy-badge {
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  color: #0b131e;
+  background: linear-gradient(135deg, #fde68a 0%, #f5b942 55%, #d97706 100%);
+  box-shadow: 0 4px 14px rgba(245, 185, 66, 0.4);
+}
+
+.winner-headline {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: #ffffff;
+  letter-spacing: 0.2px;
+}
+
+.winner-details {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.winner-stats-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.winner-stat-card {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.winner-stat-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--text-muted);
+}
+
+.winner-stat-value {
+  font-family: "PokerMono", monospace;
+  font-size: 14px;
+  font-weight: 700;
+  color: #a7f3d0;
+}
+
+.winner-elimination-note {
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: rgba(245, 185, 66, 0.12);
+  border: 1px solid rgba(245, 185, 66, 0.35);
+  color: #fde68a;
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.winner-modal-footer {
+  margin-top: 16px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.act-download-history {
+  background: #1e3a5f;
+  border-color: #60a5fa;
+  padding: 10px 12px;
+}
+
+.act-refresh-game {
+  background: #059669;
+  border-color: #34d399;
+  padding: 10px 12px;
+}
+

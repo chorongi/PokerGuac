@@ -128,6 +128,9 @@ def test_static_assets_and_offline_container_readiness_gate(tmp_path: Path) -> N
     assert 'data-testid="bet-slider"' in index_html
     assert 'data-testid="bet-input"' in index_html
     assert 'data-testid="bot-policy-hud"' in index_html
+    assert 'data-testid="winner-modal"' in index_html
+    assert 'data-testid="btn-download-history"' in index_html
+    assert 'data-testid="btn-refresh-game"' in index_html
 
     # 2. Scan all static files for external CDN links or hardcoded localhost/127.0.0.1 URLs
     text_suffixes = {".html", ".css", ".js", ".svg", ".json", ".txt"}
@@ -191,10 +194,16 @@ def test_pomdp_anti_leak_50_hand_fuzz_across_2p_6p_9p_http_and_ws(
             init_ws_state = json.loads(init_ws_text)
             assert init_ws_state["session_id"] == sid
 
+            last_state: dict[str, Any] = init_ws_state
             for hand_idx in range(num_hands):
                 if hand_idx > 0:
+                    advance_endpoint = (
+                        f"/api/sessions/{sid}/restart"
+                        if last_state.get("game_over")
+                        else f"/api/sessions/{sid}/next_hand"
+                    )
                     nh_resp = client.post(
-                        f"/api/sessions/{sid}/next_hand",
+                        advance_endpoint,
                         headers={"X-Seat-Token": seat_token},
                     )
                     assert nh_resp.status_code == 200
@@ -208,6 +217,7 @@ def test_pomdp_anti_leak_50_hand_fuzz_across_2p_6p_9p_http_and_ws(
                     assert state_resp.status_code == 200
                     http_raw = state_resp.text
                     http_state = state_resp.json()
+                    last_state = http_state
 
                     ws.send_json({"type": "sync"})
                     ws_raw = ws.receive_text()
@@ -1275,4 +1285,271 @@ def test_settlement_breakdown_uncalled_fold_win_and_showdown_overbet(
             {"amount": 15_000, "eligible_seats": [0, 2]},
             {"amount": 6_000, "eligible_seats": [2]},
         ]
+
+
+def test_freezeout_hero_wins_table_and_restart_conserves_chips(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="freeze-win-admin")
+    app = create_app(cfg)
+    client = TestClient(app)
+    mgr = app.state.session_manager
+
+    created = client.post(
+        "/api/sessions",
+        json={
+            "mode": "play",
+            "num_players": 2,
+            "human_seat": 0,
+            "bot_types": ["calling_station"],
+            "starting_stack": 10_000,
+            "sb": 50,
+            "bb": 100,
+            "carry_over_stacks": True,
+            "seed": 10,
+        },
+    )
+    assert created.status_code == 200
+    data = created.json()
+    sid = data["session_id"]
+    tok = data["seat_token"]
+
+    # Ensure seat 0 (Hero) acts first on Hand #1 with AA vs KK against CallingStation
+    sess = mgr.get_session(sid)
+    _configure_exact_deal(
+        sess.engine,
+        hole_cards_by_seat={0: "As Ah", 1: "Ks Kd"},
+        board_str="2c 7h Jd 8s 3c",
+    )
+
+    shove = client.post(
+        f"/api/sessions/{sid}/action",
+        headers={"X-Seat-Token": tok},
+        json={"discrete_action": int(PokerAction.ALL_IN)},
+    )
+    assert shove.status_code == 200
+    state = shove.json()["state"]
+
+    assert state["game_over"] is True
+    assert state["completed_hands_count"] == 1
+    tw = state["table_winner"]
+    assert tw is not None
+    assert tw["is_human"] is True
+    assert tw["seat_idx"] == 0
+    assert tw["player_id"] == "Hero"
+    assert tw["total_hands"] == 1
+    assert tw["final_stack"] == 20_000
+    assert tw["hero_eliminated_hand"] is None
+    assert tw["simulated_bot_hands"] == 0
+    assert state["seats"][0]["stack"] == 20_000
+    assert state["seats"][1]["stack"] == 0
+
+    # next_hand is blocked with HTTP 400 once table has a freezeout winner
+    nh_blocked = client.post(
+        f"/api/sessions/{sid}/next_hand",
+        headers={"X-Seat-Token": tok},
+    )
+    assert nh_blocked.status_code == 400
+
+    # /restart requires valid seat token (403 on missing/invalid/admin token)
+    for bad_headers in (
+        {},
+        {"X-Seat-Token": "wrong-seat-token"},
+        {"X-Seat-Token": "freeze-win-admin"},
+    ):
+        assert (
+            client.post(f"/api/sessions/{sid}/restart", headers=bad_headers).status_code
+            == 403
+        )
+
+    # Refresh / Restart game resets game_over, table_winner, hand_number=1, and stacks=10_000
+    restart_resp = client.post(
+        f"/api/sessions/{sid}/restart",
+        headers={"X-Seat-Token": tok},
+        json={"seed": 777},
+    )
+    assert restart_resp.status_code == 200
+    restarted = restart_resp.json()["state"]
+    assert restarted["game_over"] is False
+    assert restarted["table_winner"] is None
+    assert restarted["completed_hands_count"] == 0
+    assert restarted["hand_number"] == 1
+    occupied = [s for s in restarted["seats"] if s["occupied"]]
+    assert len(occupied) == 2
+    assert all(s["initial_hand_stack"] == 10_000 for s in occupied)
+    assert sum(s["stack"] for s in occupied) + restarted["total_pot"] == 20_000
+
+
+def test_freezeout_hero_busts_3p_auto_runs_bots_to_winner_and_hand_history_export(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="freeze-bust-admin")
+    app = create_app(cfg)
+    client = TestClient(app)
+    mgr = app.state.session_manager
+
+    # 3-player freezeout: Seat 0 Hero, Seat 1 TAG, Seat 2 LAG
+    created = client.post(
+        "/api/sessions",
+        json={
+            "mode": "play",
+            "num_players": 3,
+            "human_seat": 0,
+            "bot_types": ["tag", "lag"],
+            "starting_stack": 10_000,
+            "sb": 50,
+            "bb": 100,
+            "carry_over_stacks": True,
+            "seed": 12,
+        },
+    )
+    assert created.status_code == 200
+    data = created.json()
+    sid = data["session_id"]
+    tok = data["seat_token"]
+
+    # Configure Hand #1 so Hero (Seat 0, BTN) has KK, Seat 1 (TAG, SB) folds 2h 7d,
+    # and Seat 2 (LAG, BB) calls with AA and busts Hero!
+    sess = mgr.get_session(sid)
+    _configure_exact_deal(
+        sess.engine,
+        hole_cards_by_seat={0: "Ks Kd", 1: "2h 7d", 2: "As Ah"},
+        board_str="3c 8h Jd 9s 4c",
+    )
+
+    # Hand history auth check before hand completion -> 403 without valid seat token
+    for bad_headers in (
+        {},
+        {"X-Seat-Token": "invalid-token"},
+        {"X-Seat-Token": "freeze-bust-admin"},
+    ):
+        assert (
+            client.get(
+                f"/api/sessions/{sid}/hand_history",
+                headers=bad_headers,
+            ).status_code
+            == 403
+        )
+
+    shove = client.post(
+        f"/api/sessions/{sid}/action",
+        headers={"X-Seat-Token": tok},
+        json={"discrete_action": int(PokerAction.ALL_IN)},
+    )
+    assert shove.status_code == 200
+    state = shove.json()["state"]
+
+    # Hero was NOT auto-rebought; remaining 2 bots simulated to a single table winner
+    assert state["game_over"] is True
+    tw = state["table_winner"]
+    assert tw is not None
+    assert tw["is_human"] is False
+    assert tw["hero_eliminated_hand"] == 1
+    assert tw["simulated_bot_hands"] >= 1
+    assert tw["total_hands"] == 1 + tw["simulated_bot_hands"]
+    assert tw["total_hands"] > tw["hero_eliminated_hand"]
+    assert tw["final_stack"] == 30_000
+
+    occupied = [s for s in state["seats"] if s["occupied"]]
+    assert state["seats"][0]["stack"] == 0
+    assert sum(s["stack"] for s in occupied) == 30_000
+    solvent = [s for s in occupied if s["stack"] > 0]
+    assert len(solvent) == 1
+    assert solvent[0]["seat_idx"] == tw["seat_idx"]
+    assert solvent[0]["stack"] == 30_000
+
+    # Ground truth mirrors freezeout metadata
+    gt = client.get(
+        f"/api/admin/sessions/{sid}/ground_truth",
+        headers={"X-Admin-Token": "freeze-bust-admin"},
+    ).json()
+    assert gt["game_over"] is True
+    assert gt["table_winner"] == tw
+    assert gt["completed_hands_count"] == tw["total_hands"]
+
+    # POST /next_hand rejected with HTTP 400 once game_over is True
+    nh_resp = client.post(
+        f"/api/sessions/{sid}/next_hand",
+        headers={"X-Seat-Token": tok},
+    )
+    assert nh_resp.status_code == 400
+
+    # Verify JSON hand history export & strict POMDP card hiding across all hands
+    hist_json_resp = client.get(
+        f"/api/sessions/{sid}/hand_history?format=json",
+        headers={"X-Seat-Token": tok},
+    )
+    assert hist_json_resp.status_code == 200
+    hist_json = hist_json_resp.json()
+    assert hist_json["completed_hands_count"] == state["completed_hands_count"]
+    assert hist_json["completed_hands_count"] == tw["total_hands"]
+    assert len(hist_json["hands"]) == tw["total_hands"]
+    assert hist_json["table_winner"] == tw
+
+    # Hand #1 specific checks: Hero & LAG went to Showdown, folded TAG stayed hidden!
+    hand1 = hist_json["hands"][0]
+    assert hand1["hand_number"] == 1
+    assert hand1["street"] == "SHOWDOWN"
+    h1_seats = {s["seat_idx"]: s for s in hand1["seats"]}
+    assert h1_seats[0]["hole_cards"] == ["ks", "kd"]
+    assert h1_seats[1]["folded"] is True
+    assert h1_seats[1]["hole_cards"] is None
+    assert h1_seats[1]["hand_category_label"] is None
+    assert h1_seats[2]["hole_cards"] == ["as", "ah"]
+
+    # Across every simulated bot-vs-bot hand (#2..#N), Hero is sitting out and folded/non-showdown bots stay hidden
+    for h in hist_json["hands"][1:]:
+        is_sd = h["street"] == "SHOWDOWN"
+        for s in h["seats"]:
+            if s["seat_idx"] == 0:
+                assert s["in_hand"] is False
+                assert s["hole_cards"] is None
+            elif is_sd and s["in_hand"] and not s["folded"]:
+                assert s["hole_cards"] is not None and len(s["hole_cards"]) == 2
+            else:
+                assert s["hole_cards"] is None
+                assert s["hand_category_label"] is None
+
+    # Verify TXT hand history attachment download
+    hist_txt_resp = client.get(
+        f"/api/sessions/{sid}/hand_history?format=txt",
+        headers={"X-Seat-Token": tok},
+    )
+    assert hist_txt_resp.status_code == 200
+    assert hist_txt_resp.headers["content-type"].startswith("text/plain")
+    disp = hist_txt_resp.headers.get("content-disposition", "")
+    assert "attachment" in disp
+    assert f'pokerguac_hand_history_{sid[:8]}.txt' in disp
+
+    txt = hist_txt_resp.text
+    assert "PokerGuac Session Hand History" in txt
+    assert f"Table Winner: {tw['player_id']}" in txt
+    assert f"in {tw['total_hands']} hands (Final Stack: 30000)" in txt
+    assert "Hero Eliminated: Hand #1" in txt
+    for h_num in range(1, tw["total_hands"] + 1):
+        assert f"=== Hand #{h_num} |" in txt
+
+    # Extract Hand #1 block from the TXT report and verify folded TAG's 2h 7d never leaked
+    hand1_txt = txt.split("=== Hand #1 |", 1)[1].split("=== Hand #2 |", 1)[0]
+    assert "[ks kd]" in hand1_txt
+    assert "[as ah]" in hand1_txt
+    assert "2h" not in hand1_txt.lower()
+    assert "7d" not in hand1_txt.lower()
+
+    # Verify /restart (without JSON body, matching browser Refresh Game click) restores full table
+    restart_resp = client.post(
+        f"/api/sessions/{sid}/restart",
+        headers={"X-Seat-Token": tok},
+    )
+    assert restart_resp.status_code == 200
+    fresh = restart_resp.json()["state"]
+    assert fresh["game_over"] is False
+    assert fresh["table_winner"] is None
+    assert fresh["hand_number"] == 1
+    assert fresh["completed_hands_count"] == 0
+    fresh_occ = [s for s in fresh["seats"] if s["occupied"]]
+    assert len(fresh_occ) == 3
+    assert all(s["initial_hand_stack"] == 10_000 for s in fresh_occ)
+    assert sum(s["stack"] for s in fresh_occ) + fresh["total_pot"] == 30_000
+
 

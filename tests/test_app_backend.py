@@ -457,9 +457,9 @@ def test_spectator_hud_stepping_ppo_and_rebuy(tmp_path: Path) -> None:
     )
     assert gt_reset.status_code == 200
 
-    # Directly verify rebuy when < 2 solvent seats remain
+    # Directly verify freezeout completion (no auto-rebuy when carry_over_stacks=True) and restart_game
     telemetry = app.state.telemetry
-    rebuy_sess = PokerSession(
+    freezeout_sess = PokerSession(
         config=cfg,
         telemetry=telemetry,
         mode="spectator",
@@ -468,19 +468,28 @@ def test_spectator_hud_stepping_ppo_and_rebuy(tmp_path: Path) -> None:
         sb=50,
         bb=100,
         bot_types=["calling_station", "calling_station"],
-        seed=5,
+        seed=1,
     )
     # Force all-in showdown at 100 chips (1 BB -> BB is already all-in!)
-    while rebuy_sess.engine.hand_in_progress:
-        rebuy_sess.step_spectator(rebuy_sess.client_token)
+    while freezeout_sess.engine.hand_in_progress:
+        freezeout_sess.step_spectator(freezeout_sess.client_token)
 
-    # One player has 200 and the other has 0 (unless chopped); force 0 on seat 1 to test <2 solvent rebuy
-    rebuy_sess.engine.seats[0].stack = 200
-    rebuy_sess.engine.seats[1].stack = 0
-    next_state = rebuy_sess.start_next_hand(rebuy_sess.client_token)["state"]
-    assert next_state["hand_number"] == 2
-    assert next_state["seats"][0]["initial_hand_stack"] == 200
-    assert next_state["seats"][1]["initial_hand_stack"] == 100
+    end_spec_state = freezeout_sess.build_client_state(freezeout_sess.client_token)
+    assert end_spec_state["game_over"] is True
+    assert end_spec_state["table_winner"] is not None
+    assert end_spec_state["table_winner"]["seat_idx"] == 0
+    assert end_spec_state["table_winner"]["final_stack"] == 200
+    assert freezeout_sess.step_spectator(freezeout_sess.client_token)["stepped"] is False
+
+    with pytest.raises(ValueError, match="Table has finished with a winner"):
+        freezeout_sess.start_next_hand(freezeout_sess.client_token)
+
+    restarted_state = freezeout_sess.restart_game(freezeout_sess.client_token)["state"]
+    assert restarted_state["game_over"] is False
+    assert restarted_state["table_winner"] is None
+    assert restarted_state["hand_number"] == 1
+    assert restarted_state["seats"][0]["initial_hand_stack"] == 100
+    assert restarted_state["seats"][1]["initial_hand_stack"] == 100
 
 
 def test_websocket_auth_pomdp_broadcast_and_ui_events(tmp_path: Path) -> None:
@@ -608,6 +617,7 @@ def test_showdown_keeps_folded_opponent_cards_hidden_and_missing_ckpt_clean_404(
             "num_players": 3,
             "human_seat": 0,
             "bot_types": ["tag", "calling_station"],
+            "carry_over_stacks": False,
             "seed": 12,
         },
     ).json()
