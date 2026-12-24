@@ -30,6 +30,18 @@ KNOWN_UI_EVENTS: frozenset[str] = GROUNDING_ERROR_EVENTS | frozenset(
     }
 )
 
+TOURNAMENT_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "tournament_created",
+        "round_started",
+        "turn_action",
+        "table_hand_finished",
+        "rebuy_event",
+        "table_move",
+        "tournament_completed",
+    }
+)
+
 
 def _fresh_session_counters() -> dict[str, Any]:
     return {
@@ -53,14 +65,35 @@ def _json_safe_dict_keys(mapping: Mapping[Any, Any]) -> dict[str, Any]:
     return {str(k): v for k, v in mapping.items()}
 
 
+def _is_forbidden_seed_key(key: str) -> bool:
+    lowered = key.strip().lower()
+    return lowered == "seed" or lowered.endswith("_seed") or lowered.startswith("seed_")
+
+
+def _sanitize_no_seed(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            key_str = str(raw_k)
+            if _is_forbidden_seed_key(key_str):
+                continue
+            cleaned[key_str] = _sanitize_no_seed(raw_v)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_no_seed(item) for item in value]
+    return value
+
+
 class TelemetryLogger:
-    """Append-only thread-safe per-session JSONL telemetry logger with grounding-gap counters."""
+    """Append-only thread-safe per-session and per-tournament JSONL telemetry logger."""
 
     def __init__(self, log_dir: Path | str) -> None:
         self.log_dir: Path = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.sessions_dir: Path = self.log_dir / "sessions"
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self.tournaments_dir: Path = self.log_dir / "tournaments"
+        self.tournaments_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._session_counters: dict[str, dict[str, Any]] = {}
 
@@ -78,6 +111,57 @@ class TelemetryLogger:
                 f"Invalid session_id {session_id!r}; only [A-Za-z0-9_-] characters are allowed"
             )
         return self.sessions_dir / f"{cleaned}.jsonl"
+
+    def tournament_log_path(self, tournament_id: str) -> Path:
+        """Validate ``tournament_id`` and return its per-tournament JSONL file path."""
+        if not isinstance(tournament_id, str):
+            raise ValueError(
+                f"Invalid tournament_id {tournament_id!r}; expected a non-empty string"
+            )
+        cleaned = tournament_id.strip()
+        if (
+            not cleaned
+            or cleaned != tournament_id
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", cleaned)
+        ):
+            raise ValueError(
+                f"Invalid tournament_id {tournament_id!r}; only [A-Za-z0-9_-] characters are allowed"
+            )
+        return self.tournaments_dir / f"{cleaned}.jsonl"
+
+    def log_tournament_event(
+        self,
+        tournament_id: str,
+        event_type: str,
+        payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Append a seed-free per-tournament JSONL telemetry event thread-safely."""
+        target_path = self.tournament_log_path(tournament_id)
+        if not isinstance(event_type, str) or not event_type.strip():
+            raise ValueError("tournament event_type must be a non-empty string")
+        evt = event_type.strip()
+        if payload is not None and not isinstance(payload, Mapping):
+            raise ValueError(f"payload must be a Mapping or None, got {payload!r}")
+        sanitized_payload: dict[str, Any] = (
+            _sanitize_no_seed(payload) if payload is not None else {}
+        )
+        for reserved in ("timestamp", "ts_ms", "tournament_id", "event_type"):
+            sanitized_payload.pop(reserved, None)
+
+        with self._lock:
+            now = datetime.now(timezone.utc)
+            record: dict[str, Any] = {
+                "timestamp": now.isoformat(),
+                "ts_ms": int(time.time() * 1000),
+                "tournament_id": tournament_id,
+                "event_type": evt,
+                **sanitized_payload,
+            }
+            line = json.dumps(record, separators=(",", ":"), sort_keys=False)
+            self.tournaments_dir.mkdir(parents=True, exist_ok=True)
+            with target_path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+            return record
 
     def _ensure_session_locked(self, session_id: str) -> dict[str, Any]:
         counters = self._session_counters.get(session_id)
@@ -365,10 +449,42 @@ class TelemetryLogger:
         indexed_records.sort(key=lambda item: (item[0], item[1]))
         return [item[2] for item in indexed_records]
 
+    def read_tournament_records(
+        self, tournament_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Read logged tournament JSONL telemetry records (optionally scoped to ``tournament_id``)."""
+        if tournament_id is not None:
+            target = self.tournament_log_path(tournament_id)
+            with self._lock:
+                if not target.is_file():
+                    return []
+                lines = target.read_text(encoding="utf-8").splitlines()
+            return [json.loads(line.strip()) for line in lines if line.strip()]
+
+        with self._lock:
+            if not self.tournaments_dir.is_dir():
+                return []
+            files = sorted(self.tournaments_dir.glob("*.jsonl"))
+            file_lines: list[str] = []
+            for path in files:
+                if path.is_file():
+                    file_lines.extend(path.read_text(encoding="utf-8").splitlines())
+
+        indexed: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, raw_line in enumerate(file_lines):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            parsed = json.loads(stripped)
+            indexed.append((int(parsed.get("ts_ms", 0) or 0), idx, parsed))
+        indexed.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in indexed]
+
 
 __all__ = [
     "TurnActionSource",
     "GROUNDING_ERROR_EVENTS",
     "KNOWN_UI_EVENTS",
+    "TOURNAMENT_EVENT_TYPES",
     "TelemetryLogger",
 ]

@@ -151,6 +151,18 @@ body {
   border-color: #f59e0b;
 }
 
+.badge-mode.mode-tournament {
+  background: #0f3a2e;
+  color: #6ee7b7;
+  border-color: #10b981;
+}
+
+.badge-mode.mode-tournament_spectator {
+  background: #2b1d42;
+  color: #d8b4fe;
+  border-color: #a855f7;
+}
+
 .meta-pills {
   display: flex;
   align-items: center;
@@ -1286,4 +1298,387 @@ body {
   border-color: #34d399;
   padding: 10px 12px;
 }
+
+/* Multi-Table Tournament Strip & Table Switcher */
+.tournament-strip {
+  background: #0b131c;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 6px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tourn-strip-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.tourn-pill {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  font-family: "PokerMono", monospace;
+  color: var(--text-main);
+  white-space: nowrap;
+}
+
+.tourn-pill-round {
+  border-color: #38bdf8;
+  color: #bae6fd;
+  font-weight: 700;
+}
+
+.tourn-pill-level {
+  border-color: rgba(245, 185, 66, 0.45);
+  color: #fde68a;
+}
+
+.tourn-pill-rebuy.is-open {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #6ee7b7;
+}
+
+.tourn-pill-rebuy.is-closed {
+  background: rgba(100, 116, 139, 0.18);
+  border-color: #475569;
+  color: #94a3b8;
+}
+
+.tourn-pill-pool {
+  border-color: rgba(16, 185, 129, 0.4);
+  color: #a7f3d0;
+}
+
+.tourn-table-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.tourn-table-tab {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel-alt);
+  color: var(--text-muted);
+  font-family: "PokerSans", sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.tourn-table-tab:hover {
+  border-color: #60a5fa;
+  color: var(--text-main);
+}
+
+.tourn-table-tab.is-active {
+  background: #17304d;
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+
+.tourn-table-tab.is-final {
+  border-color: var(--accent-gold);
+}
+
+.tourn-table-you-badge {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #0284c7;
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.tourn-table-ft-badge {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(245, 185, 66, 0.25);
+  color: #fde68a;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+/* Tournament Banners (Peeking, Transfer, Post-Bust) */
+.tourn-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 14px 0;
+}
+
+.tourn-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.tourn-banner-peek {
+  background: rgba(37, 99, 235, 0.18);
+  border: 1px solid #60a5fa;
+  color: #dbeafe;
+}
+
+.tourn-banner-peek.is-urgent {
+  background: rgba(217, 119, 6, 0.24);
+  border-color: var(--accent-gold);
+  color: #fef3c7;
+}
+
+.tourn-banner-transfer {
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid #34d399;
+  color: #d1fae5;
+}
+
+.tourn-banner-postbust {
+  background: rgba(124, 58, 237, 0.18);
+  border: 1px solid #a78bfa;
+  color: #ede9fe;
+}
+
+.tourn-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tourn-banner-btn {
+  appearance: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #93c5fd;
+  background: #2563eb;
+  color: #ffffff;
+  font-family: "PokerSans", sans-serif;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tourn-banner-btn:hover {
+  filter: brightness(1.1);
+}
+
+.tourn-banner-btn-gold {
+  background: #b45309;
+  border-color: #fbbf24;
+}
+
+.tourn-banner-btn-green {
+  background: #059669;
+  border-color: #34d399;
+}
+
+.tourn-banner-close {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+/* Sidebar Live Standings & Payouts Panel */
+.tourn-standings-panel {
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 8px 12px;
+  background: #0f1823;
+  max-height: 46%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.tourn-panel-header {
+  margin-bottom: 6px;
+}
+
+.tourn-panel-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tourn-collapse-btn {
+  appearance: none;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel-alt);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-family: "PokerSans", sans-serif;
+  cursor: pointer;
+}
+
+.tourn-standings-body {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-right: 3px;
+}
+
+.tourn-standing-row {
+  display: grid;
+  grid-template-columns: 38px 1fr 48px 66px;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 11px;
+}
+
+.tourn-standing-row.is-human {
+  background: rgba(56, 189, 248, 0.14);
+  border-left: 2px solid #38bdf8;
+}
+
+.tourn-standing-row.is-busted {
+  opacity: 0.6;
+}
+
+.tourn-standing-place {
+  font-family: "PokerMono", monospace;
+  font-weight: 700;
+  color: var(--accent-gold);
+}
+
+.tourn-standing-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-main);
+  font-weight: 700;
+}
+
+.tourn-standing-meta {
+  font-family: "PokerMono", monospace;
+  font-size: 10px;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.tourn-standing-stack {
+  font-family: "PokerMono", monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: #a7f3d0;
+  text-align: right;
+}
+
+/* Tournament Setup Controls & Modals */
+.tourn-cfg-section {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.06);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+}
+
+.tourn-cfg-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.tourn-modal-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border-subtle);
+  font-family: "PokerMono", monospace;
+  font-size: 11.5px;
+  color: #dbeafe;
+}
+
+.tourn-modal-stack-btns {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.tourn-modal-stack-btns .act-btn {
+  width: 100%;
+}
+
+.tourn-results-card {
+  width: 660px;
+  max-width: calc(100vw - 24px);
+  border: 1px solid rgba(245, 185, 66, 0.55);
+}
+
+.tourn-results-table-wrap {
+  margin-top: 12px;
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: #0b121a;
+}
+
+.tourn-results-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.tourn-results-table th {
+  position: sticky;
+  top: 0;
+  background: #101925;
+  color: var(--text-muted);
+  text-align: left;
+  padding: 6px 8px;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.tourn-results-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid rgba(36, 52, 71, 0.5);
+  font-family: "PokerMono", monospace;
+}
+
+.tourn-results-table tr.is-human-row {
+  background: rgba(56, 189, 248, 0.14);
+  font-weight: 700;
+}
+
+.tourn-net-pos {
+  color: #6ee7b7;
+}
+
+.tourn-net-neg {
+  color: #fca5a5;
+}
+
 

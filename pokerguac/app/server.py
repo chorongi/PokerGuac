@@ -25,6 +25,11 @@ from pokerguac.app.session import (
     list_available_bots,
 )
 from pokerguac.app.telemetry import TelemetryLogger
+from pokerguac.app.tournament_session import (
+    TournamentSession,
+    TournamentSessionManager,
+    TournamentSessionMode,
+)
 from pokerguac.core.pots import DEFAULT_ANTE, DEFAULT_BB, DEFAULT_SB, DEFAULT_STARTING_STACK
 from pokerguac.core.state import MAX_SEATS
 
@@ -111,6 +116,68 @@ class AdminResetRequest(BaseModel):
     reset_telemetry_counters: bool = False
 
 
+class CreateTournamentRequest(BaseModel):
+    """Payload for ``POST /api/tournaments`` (strictly forbids any client seed)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: TournamentSessionMode = "tournament"
+    num_players: int = 18
+    max_seats: int = MAX_SEATS
+    starting_stack: int = DEFAULT_STARTING_STACK
+    buy_in: int = 100
+    hands_per_level: int = 10
+    rebuy_max_level: int | None = None
+    max_rebuys_per_player: int = 2
+    allow_bot_rebuys: bool = True
+    bot_rebuy_prob: float = 1.0
+    human_unlimited_rebuys: bool = False
+    bot_type: str | None = None
+    bot_types: list[str] | None = None
+    bot_lineup: list[str] | str | None = None
+    shot_clock_sec: float | None = None
+    reveal_all_cards: bool = False
+    allow_remote_checkpoints: bool = False
+
+
+class TournamentNextRoundRequest(BaseModel):
+    """Empty payload for ``POST /api/tournaments/{tournament_id}/next_round`` (forbids seed)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class TournamentViewTableRequest(BaseModel):
+    """Payload for ``POST /api/tournaments/{tournament_id}/view_table``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    table_id: int
+
+
+class TournamentRebuyRequest(BaseModel):
+    """Payload for ``POST /api/tournaments/{tournament_id}/rebuy``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    accept: bool
+
+
+class TournamentSimulateRequest(BaseModel):
+    """Optional payload for ``POST /api/tournaments/{tournament_id}/simulate_to_finish``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_rounds: int = 10_000
+
+
+class TournamentStepRequest(BaseModel):
+    """Optional payload for ``POST /api/tournaments/{tournament_id}/step``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    table_id: int | None = None
+
+
 class _WebSocketHub:
     """Per-session notification queues waking connected WebSocket streams on state mutations."""
 
@@ -173,6 +240,17 @@ def _lookup_session_or_404(manager: SessionManager, session_id: str) -> PokerSes
         raise HTTPException(status_code=404, detail=f"Session {session_id!r} not found") from exc
 
 
+def _lookup_tournament_or_404(
+    manager: TournamentSessionManager, tournament_id: str
+) -> TournamentSession:
+    try:
+        return manager.get_tournament(tournament_id)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Tournament {tournament_id!r} not found"
+        ) from exc
+
+
 def create_app(config: AppConfig | None = None) -> FastAPI:
     """Create and configure the server-authoritative PokerGuac FastAPI application."""
     cfg = config if config is not None else AppConfig.from_env()
@@ -180,7 +258,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     telemetry = TelemetryLogger(cfg.log_dir)
     session_manager = SessionManager(cfg, telemetry)
+    tournament_manager = TournamentSessionManager(
+        cfg,
+        telemetry,
+        policy_cache=session_manager._policy_cache,
+    )
     ws_hub = _WebSocketHub()
+    tournament_ws_hub = _WebSocketHub()
 
     app = FastAPI(
         title="PokerGuac Server",
@@ -190,7 +274,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     app.state.config = cfg
     app.state.telemetry = telemetry
     app.state.session_manager = session_manager
+    app.state.tournament_manager = tournament_manager
+    app.state.tournament_session_manager = tournament_manager
     app.state.ws_hub = ws_hub
+    app.state.tournament_ws_hub = tournament_ws_hub
 
     if CARD_DECK_DIR.is_dir():
         app.mount(
@@ -615,6 +702,352 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                         pass
             ws_hub.unsubscribe(session_id, queue)
 
+    @app.post("/api/tournaments")
+    async def create_tournament_endpoint(
+        body: CreateTournamentRequest | None = Body(default=None),
+    ) -> dict[str, Any]:
+        req = body if body is not None else CreateTournamentRequest()
+        try:
+            tournament = tournament_manager.create_tournament(
+                mode=req.mode,
+                num_players=req.num_players,
+                max_seats=req.max_seats,
+                starting_stack=req.starting_stack,
+                buy_in=req.buy_in,
+                hands_per_level=req.hands_per_level,
+                rebuy_max_level=req.rebuy_max_level,
+                max_rebuys_per_player=req.max_rebuys_per_player,
+                allow_bot_rebuys=req.allow_bot_rebuys,
+                bot_rebuy_prob=req.bot_rebuy_prob,
+                human_unlimited_rebuys=req.human_unlimited_rebuys,
+                bot_type=req.bot_type,
+                bot_types=req.bot_types,
+                bot_lineup=req.bot_lineup,
+                shot_clock_sec=req.shot_clock_sec,
+                reveal_all_cards=req.reveal_all_cards,
+                allow_remote_checkpoints=req.allow_remote_checkpoints,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        token = tournament.seat_token
+        return {
+            "tournament_id": tournament.tournament_id,
+            "seat_token": token,
+            "mode": tournament.mode,
+            "state": tournament.build_client_state(token),
+        }
+
+    @app.get("/api/tournaments/{tournament_id}/state")
+    async def get_tournament_state(
+        tournament_id: str,
+        table_id: int | None = Query(default=None),
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        tournament = _lookup_tournament_or_404(tournament_manager, tournament_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+        try:
+            tournament.verify_token(resolved_token)
+            if tournament.check_shot_clock():
+                tournament_ws_hub.notify(tournament_id, tournament.state_version)
+            return tournament.build_client_state(resolved_token, viewed_table_id=table_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/tournaments/{tournament_id}/action")
+    async def post_tournament_action(
+        tournament_id: str,
+        body: SubmitActionRequest,
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        tournament = _lookup_tournament_or_404(tournament_manager, tournament_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+
+        if body.raw_action is not None and (
+            body.kind is not None or body.raise_to is not None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Ambiguous action payload: cannot combine 'raw_action' with 'kind' or 'raise_to'",
+            )
+        if body.discrete_action is not None and (
+            body.raw_action is not None
+            or body.kind is not None
+            or body.raise_to is not None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Ambiguous action payload: cannot combine 'discrete_action' with 'raw_action', 'kind', or 'raise_to'",
+            )
+
+        raw_payload: dict[str, Any] | None = None
+        if body.raw_action is not None:
+            raw_payload = body.raw_action
+        elif body.kind is not None:
+            raw_payload = {"kind": body.kind, "raise_to": body.raise_to}
+
+        try:
+            result = tournament.submit_human_action(
+                resolved_token,
+                discrete_action=body.discrete_action,
+                raw_action=raw_payload,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        tournament_ws_hub.notify(tournament_id, tournament.state_version)
+        return result
+
+    @app.post("/api/tournaments/{tournament_id}/next_round")
+    async def post_tournament_next_round(
+        tournament_id: str,
+        body: TournamentNextRoundRequest | None = Body(default=None),
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        _ = body
+        tournament = _lookup_tournament_or_404(tournament_manager, tournament_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+        try:
+            result = tournament.start_next_round(resolved_token)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        tournament_ws_hub.notify(tournament_id, tournament.state_version)
+        return result
+
+    @app.post("/api/tournaments/{tournament_id}/view_table")
+    async def post_tournament_view_table(
+        tournament_id: str,
+        body: TournamentViewTableRequest,
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        tournament = _lookup_tournament_or_404(tournament_manager, tournament_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+        try:
+            result = tournament.set_viewed_table(resolved_token, body.table_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        tournament_ws_hub.notify(tournament_id, tournament.state_version)
+        return result
+
+    @app.post("/api/tournaments/{tournament_id}/rebuy")
+    async def post_tournament_rebuy(
+        tournament_id: str,
+        body: TournamentRebuyRequest,
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        tournament = _lookup_tournament_or_404(tournament_manager, tournament_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+        try:
+            result = tournament.resolve_human_rebuy(resolved_token, accept=body.accept)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        tournament_ws_hub.notify(tournament_id, tournament.state_version)
+        return result
+
+    @app.post("/api/tournaments/{tournament_id}/simulate_to_finish")
+    async def post_tournament_simulate_to_finish(
+        tournament_id: str,
+        body: TournamentSimulateRequest | None = Body(default=None),
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        tournament = _lookup_tournament_or_404(tournament_manager, tournament_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+        max_rounds = body.max_rounds if body is not None else 10_000
+        try:
+            result = tournament.simulate_to_finish(resolved_token, max_rounds=max_rounds)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        tournament_ws_hub.notify(tournament_id, tournament.state_version)
+        return result
+
+    @app.post("/api/tournaments/{tournament_id}/step")
+    async def post_tournament_spectator_step(
+        tournament_id: str,
+        body: TournamentStepRequest | None = Body(default=None),
+        table_id: int | None = Query(default=None),
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        tournament = _lookup_tournament_or_404(tournament_manager, tournament_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+        target_tid = body.table_id if (body is not None and body.table_id is not None) else table_id
+        try:
+            result = tournament.step_spectator_bot(resolved_token, table_id=target_tid)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        tournament_ws_hub.notify(tournament_id, tournament.state_version)
+        return result
+
+    @app.post("/api/tournaments/{tournament_id}/spectator_config")
+    async def post_tournament_spectator_config(
+        tournament_id: str,
+        body: SpectatorConfigRequest,
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        tournament = _lookup_tournament_or_404(tournament_manager, tournament_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+        try:
+            result = tournament.set_spectator_config(
+                resolved_token,
+                reveal_all_cards=body.reveal_all_cards,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        tournament_ws_hub.notify(tournament_id, tournament.state_version)
+        return result
+
+    @app.get("/api/tournaments/{tournament_id}/history", response_model=None)
+    async def get_tournament_history(
+        tournament_id: str,
+        format: Literal["txt", "json"] = Query(default="txt"),
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> PlainTextResponse | dict[str, Any]:
+        tournament = _lookup_tournament_or_404(tournament_manager, tournament_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+        try:
+            exported = tournament.export_history(resolved_token, fmt=format)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if format == "json":
+            assert isinstance(exported, dict)
+            return exported
+        assert isinstance(exported, str)
+        filename = f"pokerguac_tournament_{tournament.tournament_id[:8]}.txt"
+        return PlainTextResponse(
+            content=exported,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
+
+    @app.websocket("/ws/tournaments/{tournament_id}")
+    async def websocket_tournament(
+        websocket: WebSocket,
+        tournament_id: str,
+        token: str | None = Query(default=None),
+    ) -> None:
+        header_token = websocket.headers.get("x-seat-token")
+        resolved_token = (token or header_token or "").strip()
+
+        try:
+            tournament = tournament_manager.get_tournament(tournament_id)
+        except KeyError:
+            await websocket.close(code=1008)
+            return
+
+        try:
+            tournament.verify_token(resolved_token)
+        except PermissionError:
+            await websocket.close(code=1008)
+            return
+
+        await websocket.accept()
+        queue = tournament_ws_hub.subscribe(tournament_id)
+        recv_task: asyncio.Task[Any] | None = None
+        queue_task: asyncio.Task[int] | None = None
+
+        try:
+            if tournament.check_shot_clock():
+                tournament_ws_hub.notify(tournament_id, tournament.state_version)
+            last_sent_version = tournament.state_version
+            await websocket.send_json(tournament.build_client_state(resolved_token))
+
+            while True:
+                if recv_task is None:
+                    recv_task = asyncio.create_task(websocket.receive_json())
+                if queue_task is None:
+                    queue_task = asyncio.create_task(queue.get())
+
+                done, _ = await asyncio.wait(
+                    {recv_task, queue_task},
+                    timeout=_WS_TICK_INTERVAL_SEC,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+                if recv_task in done:
+                    try:
+                        incoming = recv_task.result()
+                    except WebSocketDisconnect:
+                        break
+                    except Exception:
+                        break
+                    finally:
+                        recv_task = None
+
+                    if isinstance(incoming, dict) and incoming.get("type") == "ping":
+                        await websocket.send_json({"type": "pong"})
+                    elif isinstance(incoming, dict) and incoming.get("type") == "sync":
+                        await websocket.send_json(
+                            tournament.build_client_state(resolved_token)
+                        )
+                        last_sent_version = tournament.state_version
+
+                if queue_task in done:
+                    _ = queue_task.result()
+                    queue_task = None
+                    while not queue.empty():
+                        try:
+                            queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+
+                if tournament.check_shot_clock():
+                    tournament_ws_hub.notify(tournament_id, tournament.state_version)
+
+                if tournament.state_version != last_sent_version:
+                    last_sent_version = tournament.state_version
+                    await websocket.send_json(
+                        tournament.build_client_state(resolved_token)
+                    )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            for task in (recv_task, queue_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except (asyncio.CancelledError, WebSocketDisconnect, Exception):
+                        pass
+            tournament_ws_hub.unsubscribe(tournament_id, queue)
+
     return app
 
 
@@ -677,6 +1110,12 @@ __all__ = [
     "SpectatorConfigRequest",
     "UIEventRequest",
     "AdminResetRequest",
+    "CreateTournamentRequest",
+    "TournamentNextRoundRequest",
+    "TournamentViewTableRequest",
+    "TournamentRebuyRequest",
+    "TournamentSimulateRequest",
+    "TournamentStepRequest",
     "create_app",
     "main",
 ]

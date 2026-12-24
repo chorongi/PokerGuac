@@ -8,11 +8,12 @@ Modular **2–9 Player No-Limit Texas Hold'em (NLHE)** Multi-Agent Reinforcement
 
 ## Package Architecture
 
-- `pokerguac.core` — Zero-GUI, exact-integer NLHE state machine (`2–9` seats: Heads-Up, 6-Max, 9-Max), self-contained 7-card lookup hand evaluator (`cards.py`), multi-way side-pot solver (`pots.py`), discrete 6-action RL bet buckets + exact `RawAction` chip raises, and hand-boundary tournament hooks (`engine.py`, `state.py`).
+- `pokerguac.core` — Zero-GUI, exact-integer NLHE state machine (`2–9` seats: Heads-Up, 6-Max, 9-Max), self-contained 7-card lookup hand evaluator (`cards.py`), multi-way side-pot solver (`pots.py`), discrete 6-action RL bet buckets + exact `RawAction` chip raises, Big-Blind Ante (`ante_mode="bba"`), and hand-boundary tournament hooks (`engine.py`, `state.py`).
 - `pokerguac.envs` — Standardized PettingZoo `AECEnv` (`aec_env.py`) and `Gymnasium` (`gym_env.py`) environments using the universal `268`-dim 9-seat ego-centric POMDP observation tensor and dynamic boolean `action_mask` (`encoder.py`), plus Leduc Hold'em sanity-check environment (`leduc.py`) and visual computer-use protocol contract (`envs.visual`).
 - `pokerguac.agents` — Complete bot & solver suite ([full math & algorithm guide](./pokerguac/agents/README.md)): Heuristic archetypes (`RandomLegal`, `CallingStation`, `Nit`, `TAG`, `LAG`), Monte Carlo showdown equity (`EquityPotOddsAgent`), exact Leduc `TabularDCFRSolver` / `TabularCFRPlusSolver` + `NashConv` exploitability, Brown et al. (2019) `DeepCFRTrainer` (`deep_cfr.py`), Masked Actor-Critic (`network.py`), Universal Multi-Table Self-Play PPO via **PyTorch Lightning + Comet (`project="poker"`)** (`ppo_lightning.py`), `SymbolicLLMAgent` (`llm_agent.py` with Anthropic/OpenAI/Offline backends), Comet-first `CheckpointRegistry` (`registry.py`), and CLI entrypoints (`cli.py`).
+- `pokerguac.tournament` — Multi-table 9-Max Big-Blind Ante (`BBA`) tournament orchestrator (`manager.py`), escalating blind schedules & re-buy window (`schedule.py`), automatic $\pm 1$ table balancing & table breaking to Final Table (`balancer.py`), and integer prize pool & TDA Rule 57B tie-broken standings (`payouts.py`).
 - `pokerguac.eval` — Zero-sum/mask/determinism invariant gates (`invariants.py`) and $N$-seat rotational Duplicate-Deal evaluation (`bb/100 ± 95% CI`) (`duplicate.py`).
-- `pokerguac.app` — 100% offline-capable, container-ready FastAPI + WebSocket + Vanilla HTML/CSS/JS Poker UI (`server.py`, `session.py`, `telemetry.py`, `config.py`, `static/`) supporting **Play**, **Spectator + Policy HUD**, and **1280×800 Benchmark** modes.
+- `pokerguac.app` — 100% offline-capable, container-ready FastAPI + WebSocket + Vanilla HTML/CSS/JS Poker UI (`server.py`, `session.py`, `tournament_session.py`, `telemetry.py`, `config.py`, `static/`) supporting **Play**, **Spectator + Policy HUD**, **1280×800 Benchmark**, and **Multi-Table 9-Max BBA Tournament** modes.
 
 ## Installation
 
@@ -49,6 +50,10 @@ conda activate poker && pip install -e '.[dev]'
 
   # Exact Leduc Hold'em Best-Response NashConv & Exploitability
   pokerguac-eval --agent tabular_cfr --num-deals 1000 --leduc-exploitability
+
+  # Headless Multi-Table 9-Max BBA Tournament Benchmark (Win%, Final Table%, ITM%, ROI% ± 95% CI)
+  pokerguac-eval --agent ppo --checkpoint checkpoints/universal_ppo.pt --tournament --num-tournaments 20 --tournament-players 18 --max-seats 9 --hands-per-level 10 --max-rebuys 2
+  # Freezeout bots (disable re-buys): add --no-bot-rebuys
   ```
 
 - **Run the Test Suite (`pytest`):**
@@ -239,3 +244,7 @@ The FastAPI server (`pokerguac.app.server`) is strictly **server-authoritative**
    - Locked `1280×800` viewport with server-enforced **shot-clock** (auto-checks if `cost_to_call == 0`, else auto-folds on expiry), configurable `2-color` / `4-color` deck, hotkey toggle, and optional Confirm All-In modal.
    - **Capability-Token Security Split:** Clients receive only a scoped `seat_token` (`X-Seat-Token` / `?token=`) which enforces strict POMDP filtering (opponent hole cards and undealt deck cards are never serialized before Showdown, and folded hands remain hidden). Privileged `/api/admin/sessions/{id}/ground_truth` and deterministic `/api/admin/sessions/{id}/reset` require `X-Admin-Token`.
    - **Per-Session JSONL Telemetry & Grounding-Gap Counters:** Appends structured `hand_started`, `turn_action`, `hand_finished` (with all dealt players' actual hole cards annotated with `[Hidden]` when mucked/non-observable), and `ui_event` records to `$POKERGUAC_LOG_DIR/sessions/<session_id>.jsonl`, tracking grounding errors (`disabled_control_click`, `invalid_bet_input`, `confirm_allin_cancelled`, `shot_clock_timeout`).
+4. **Multi-Table 9-Max BBA Tournament Modes (`mode=tournament` & `mode=tournament_spectator`)**
+   - **Multi-Table Orchestration:** `12–72` entrants across `9-Max` tables (`POST /api/tournaments`, `/ws/tournaments/{id}`) with escalating Big-Blind Ante (`BBA`) schedules, automatic $\pm 1$ table balancing & table breaking down to the Final Table, live standings, and exact integer TDA Rule 57B payouts.
+   - **Re-buys & Post-Bust Continuation:** Supports configurable re-buy cutoffs (`rebuy_max_level`), per-player re-buy caps (`max_rebuys_per_player`), optional `human_unlimited_rebuys`, and interactive post-bust choice to spectate remaining bot tables (`POST /next_round`) or fast-forward (`POST /simulate_to_finish`).
+   - **Cross-Table Peeking & Zero-Seed POMDP Security:** Players can inspect other live or finished tables via `POST /view_table` with strict POMDP card masking (all unrevealed/folded/mucked cards hidden; `legal_actions` disabled while peeking; `reveal_all_cards` forbidden outside `tournament_spectator` mode). Client requests cannot supply or read RNG seeds (`seed` rejected with `422`), and per-tournament telemetry logs cleanly to `$POKERGUAC_LOG_DIR/tournaments/<tournament_id>.jsonl` with zero seed fields.

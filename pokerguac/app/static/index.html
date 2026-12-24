@@ -43,10 +43,47 @@
       </div>
     </header>
 
+    <!-- Multi-Table Tournament Strip (Tournament Modes Only) -->
+    <div id="tournament-strip" class="tournament-strip hidden" data-testid="tournament-strip">
+      <div class="tourn-strip-metrics">
+        <span id="tourn-round-pill" class="tourn-pill tourn-pill-round" data-testid="tourn-round-pill">Round 1</span>
+        <span id="tourn-level-pill" class="tourn-pill tourn-pill-level" data-testid="tourn-level-pill">Lvl 1 &bull; 50/100 &bull; 10 left</span>
+        <span id="tourn-rebuy-pill" class="tourn-pill tourn-pill-rebuy" data-testid="tourn-rebuy-pill">Re-buys Open</span>
+        <span id="tourn-players-pill" class="tourn-pill" data-testid="tourn-players-pill">18 / 18 Players</span>
+        <span id="tourn-pool-pill" class="tourn-pill tourn-pill-pool" data-testid="tourn-pool-pill">Pool: 1,800</span>
+      </div>
+      <div id="tourn-table-bar" class="tourn-table-bar" data-testid="tourn-table-bar"></div>
+    </div>
+
     <!-- Main Workspace -->
     <main class="workspace">
       <!-- Left: Felt Table + Controls -->
       <section class="table-column">
+        <!-- Tournament Peeking & Transfer Banners -->
+        <div id="tourn-banners" class="tourn-banners hidden" data-testid="tourn-banners">
+          <div id="tourn-peek-banner" class="tourn-banner tourn-banner-peek hidden" data-testid="tourn-peek-banner">
+            <span id="tourn-peek-text">Peeking Table 2</span>
+            <button type="button" id="btn-return-my-table" class="tourn-banner-btn" data-testid="btn-return-my-table">
+              Return to My Table
+            </button>
+          </div>
+          <div id="tourn-transfer-banner" class="tourn-banner tourn-banner-transfer hidden" data-testid="tourn-transfer-banner">
+            <span id="tourn-transfer-text"></span>
+            <button type="button" id="btn-dismiss-transfer" class="tourn-banner-close" data-testid="btn-dismiss-transfer">&times;</button>
+          </div>
+          <div id="tourn-postbust-banner" class="tourn-banner tourn-banner-postbust hidden" data-testid="tourn-postbust-banner">
+            <span id="tourn-postbust-text">Eliminated — Spectating Remaining Tables</span>
+            <div class="tourn-banner-actions">
+              <button type="button" id="btn-strip-next-round" class="tourn-banner-btn tourn-banner-btn-green hidden" data-testid="btn-strip-next-round">
+                Next Round
+              </button>
+              <button type="button" id="btn-strip-sim-finish" class="tourn-banner-btn tourn-banner-btn-gold" data-testid="btn-strip-sim-finish">
+                Simulate to Finish
+              </button>
+            </div>
+          </div>
+        </div>
+
         <div class="table-stage" data-testid="table-stage">
           <div class="poker-table" data-testid="poker-table">
             <div class="table-rail"></div>
@@ -188,6 +225,18 @@
           <div id="hud-prob-bars" class="hud-prob-bars" data-testid="hud-prob-bars"></div>
         </section>
 
+        <!-- Tournament Live Standings & Payouts (Tournament Modes Only) -->
+        <section id="tournament-standings-panel" class="panel tourn-standings-panel hidden" data-testid="tournament-standings-panel">
+          <div class="panel-header tourn-panel-header">
+            <span class="panel-title">Standings &amp; Payouts</span>
+            <div class="tourn-panel-header-right">
+              <span id="tourn-payouts-summary" class="history-count"></span>
+              <button type="button" id="btn-toggle-standings" class="tourn-collapse-btn" data-testid="btn-toggle-standings">Hide</button>
+            </div>
+          </div>
+          <div id="tourn-standings-body" class="tourn-standings-body" data-testid="tourn-standings-body"></div>
+        </section>
+
         <!-- Hand History Log -->
         <section class="panel history-panel">
           <div class="panel-header">
@@ -215,15 +264,17 @@
               <option value="play">Play vs. Bot</option>
               <option value="spectator">Spectator + Bot HUD</option>
               <option value="benchmark">Benchmark (1280&times;800)</option>
+              <option value="tournament">Multi-Table Tournament (9-Max BBA)</option>
+              <option value="tournament_spectator">Tournament Spectator (Bots Only)</option>
             </select>
           </label>
 
-          <label class="form-field">
+          <label class="form-field" id="cfg-cash-seats-field">
             <span>Seats (2&ndash;9)</span>
             <input type="number" id="cfg-num-players" data-testid="cfg-num-players" min="2" max="9" value="6">
           </label>
 
-          <label class="form-field">
+          <label class="form-field" id="cfg-cash-stack-field">
             <span>Starting Stack (BB)</span>
             <input type="number" id="cfg-stack-bb" data-testid="cfg-stack-bb" min="10" max="1000" value="100">
           </label>
@@ -233,10 +284,54 @@
             <input type="number" id="cfg-shot-clock" data-testid="cfg-shot-clock" min="0" max="120" value="0">
           </label>
 
+          <!-- Tournament Setup Fields (Revealed in Tournament Modes) -->
+          <div id="tournament-cfg-section" class="tourn-cfg-section form-field-wide hidden" data-testid="tournament-cfg-section">
+            <div class="tourn-cfg-grid">
+              <label class="form-field">
+                <span>Field Size (12&ndash;72, 9-Max)</span>
+                <input type="number" id="cfg-tourn-players" data-testid="cfg-tourn-players" min="12" max="72" value="18">
+              </label>
+
+              <label class="form-field">
+                <span>Hands per Blind Level (K)</span>
+                <input type="number" id="cfg-tourn-hpl" data-testid="cfg-tourn-hpl" min="1" max="500" value="10">
+              </label>
+
+              <label class="form-field">
+                <span>Re-buy Cutoff Level</span>
+                <select id="cfg-tourn-rebuy-cutoff" data-testid="cfg-tourn-rebuy-cutoff">
+                  <option value="auto">Auto (~15&ndash;20 BB / Level 6)</option>
+                  <option value="0">0 (No Re-buys / Freezeout)</option>
+                  <option value="3">Level 3</option>
+                  <option value="4">Level 4</option>
+                  <option value="6">Level 6</option>
+                  <option value="8">Level 8</option>
+                  <option value="10">Level 10</option>
+                </select>
+              </label>
+
+              <label class="form-field">
+                <span>Max Re-buys per Player</span>
+                <input type="number" id="cfg-tourn-max-rebuys" data-testid="cfg-tourn-max-rebuys" min="0" max="20" value="2">
+              </label>
+
+              <div class="form-field form-field-wide form-checks">
+                <label class="check-row">
+                  <input type="checkbox" id="cfg-tourn-bot-rebuys" data-testid="cfg-tourn-bot-rebuys" checked>
+                  <span>Allow Bot Re-buys</span>
+                </label>
+                <label class="check-row" id="cfg-tourn-unlim-row">
+                  <input type="checkbox" id="cfg-tourn-human-unlimited" data-testid="cfg-tourn-human-unlimited">
+                  <span>Unlimited Re-buys for Human Player</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
           <label class="form-field form-field-wide">
             <span>Bot Lineup (comma-separated or single archetype)</span>
             <select id="cfg-bot-preset" data-testid="cfg-bot-preset">
-              <option value="mixed">Mixed Table (TAG, LAG, Nit, Calling Station, Random)</option>
+              <option value="mixed">Mixed Balanced Ladder (TAG, LAG, Nit, Equity, Calling Station)</option>
               <option value="universal_ppo">Universal PPO (if checkpoint available)</option>
               <option value="deep_cfr">Deep CFR (Neural GTO)</option>
               <option value="equity">Equity Pot-Odds (Monte Carlo)</option>
@@ -321,6 +416,95 @@
           </button>
           <button type="button" id="btn-refresh-game" class="act-btn act-refresh-game" data-testid="btn-refresh-game">
             Refresh Game
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tournament Re-buy Decision Modal -->
+  <div id="tournament-rebuy-modal" class="modal-backdrop hidden" data-testid="tournament-rebuy-modal">
+    <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-labelledby="tourn-rebuy-title">
+      <div class="modal-header winner-modal-header">
+        <h2 id="tourn-rebuy-title">Tournament Re-buy Available</h2>
+      </div>
+      <div class="modal-body">
+        <p id="tourn-rebuy-summary" class="confirm-text" data-testid="tourn-rebuy-summary">
+          You busted! Re-buy window is open.
+        </p>
+        <div id="tourn-rebuy-meta" class="tourn-modal-meta"></div>
+        <div id="tourn-rebuy-error" class="modal-error hidden"></div>
+        <div class="tourn-modal-stack-btns">
+          <button type="button" id="btn-tourn-rebuy-accept" class="act-btn act-next-hand" data-testid="btn-tourn-rebuy-accept">
+            Re-buy (+10,000 chips, +1 Buy-in)
+          </button>
+          <button type="button" id="btn-tourn-rebuy-decline" class="act-btn act-fold" data-testid="btn-tourn-rebuy-decline">
+            Decline Re-buy (Eliminate)
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tournament Post-Bust Choice Modal -->
+  <div id="tournament-bust-modal" class="modal-backdrop hidden" data-testid="tournament-bust-modal">
+    <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-labelledby="tourn-bust-title">
+      <div class="modal-header">
+        <h2 id="tourn-bust-title">Eliminated from Tournament</h2>
+        <button type="button" id="btn-close-bust-modal" class="modal-close" data-testid="btn-close-bust-modal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="tourn-bust-summary" class="confirm-text" data-testid="tourn-bust-summary">
+          You have been eliminated. Watch the remaining tables or simulate straight to the final standings.
+        </p>
+        <div id="tourn-bust-error" class="modal-error hidden"></div>
+        <div class="tourn-modal-stack-btns">
+          <button type="button" id="btn-tourn-spectate-rest" class="act-btn act-primary" data-testid="btn-tourn-spectate-rest">
+            Spectate Remaining Tables
+          </button>
+          <button type="button" id="btn-tourn-sim-finish" class="act-btn act-bet" data-testid="btn-tourn-sim-finish">
+            Simulate to Finish
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tournament Final Results Modal -->
+  <div id="tournament-results-modal" class="modal-backdrop hidden" data-testid="tournament-results-modal">
+    <div class="modal-card tourn-results-card" role="dialog" aria-modal="true" aria-labelledby="tourn-results-title">
+      <div class="modal-header winner-modal-header">
+        <h2 id="tourn-results-title">Tournament Complete</h2>
+        <button type="button" id="btn-close-tourn-results" class="modal-close" data-testid="btn-close-tourn-results">&times;</button>
+      </div>
+      <div class="modal-body winner-modal-body">
+        <div class="winner-banner">
+          <div class="winner-trophy-badge" aria-hidden="true">&#9813;</div>
+          <h3 id="tourn-champion-headline" class="winner-headline" data-testid="tourn-champion-headline">Champion</h3>
+        </div>
+        <div id="tourn-human-summary" class="winner-details" data-testid="tourn-human-summary"></div>
+        <div class="tourn-results-table-wrap">
+          <table class="tourn-results-table" data-testid="tourn-results-table">
+            <thead>
+              <tr>
+                <th>Place</th>
+                <th>Player</th>
+                <th>Buy-ins</th>
+                <th>Status</th>
+                <th>Prize</th>
+                <th>Net</th>
+              </tr>
+            </thead>
+            <tbody id="tourn-results-tbody"></tbody>
+          </table>
+        </div>
+        <div id="tourn-results-error" class="modal-error hidden"></div>
+        <div class="modal-footer winner-modal-footer">
+          <button type="button" id="btn-tourn-download-history" class="act-btn act-download-history" data-testid="btn-tourn-download-history">
+            Download Tournament History
+          </button>
+          <button type="button" id="btn-tourn-new" class="act-btn act-refresh-game" data-testid="btn-tourn-new">
+            New Tournament
           </button>
         </div>
       </div>

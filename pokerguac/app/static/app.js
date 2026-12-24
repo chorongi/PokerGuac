@@ -19,11 +19,19 @@
   };
 
   const state = {
+    sessionKind: "session", // "session" | "tournament"
     sessionId: null,
+    tournamentId: null,
     seatToken: null,
     clientState: null,
     availableBots: [],
     unitMode: "chips", // "chips" | "bb"
+    uiPrefs: {
+      deckStyle: "2color",
+      hotkeysEnabled: true,
+      confirmAllinModal: false,
+    },
+    standingsCollapsed: false,
     ws: null,
     wsReconnectTimer: null,
     autoplayActive: false,
@@ -33,6 +41,10 @@
     shotClockRemainingSnapshotMs: null,
     pendingAllInPayload: null,
     winnerModalDismissedKey: null,
+    lastHumanMoveKey: null,
+    dismissedMoveKey: null,
+    bustModalShownForTid: null,
+    tournResultsDismissedKey: null,
     lastBetRangeKey: null,
     lastHistoryCount: -1,
     busyRequest: false,
@@ -138,6 +150,66 @@
     dom.winnerModalError = $("winner-modal-error");
     dom.btnDownloadHistory = $("btn-download-history");
     dom.btnRefreshGame = $("btn-refresh-game");
+
+    // Tournament DOM elements
+    dom.tournamentStrip = $("tournament-strip");
+    dom.tournRoundPill = $("tourn-round-pill");
+    dom.tournLevelPill = $("tourn-level-pill");
+    dom.tournRebuyPill = $("tourn-rebuy-pill");
+    dom.tournPlayersPill = $("tourn-players-pill");
+    dom.tournPoolPill = $("tourn-pool-pill");
+    dom.tournTableBar = $("tourn-table-bar");
+
+    dom.tournBanners = $("tourn-banners");
+    dom.tournPeekBanner = $("tourn-peek-banner");
+    dom.tournPeekText = $("tourn-peek-text");
+    dom.btnReturnMyTable = $("btn-return-my-table");
+    dom.tournTransferBanner = $("tourn-transfer-banner");
+    dom.tournTransferText = $("tourn-transfer-text");
+    dom.btnDismissTransfer = $("btn-dismiss-transfer");
+    dom.tournPostbustBanner = $("tourn-postbust-banner");
+    dom.tournPostbustText = $("tourn-postbust-text");
+    dom.btnStripNextRound = $("btn-strip-next-round");
+    dom.btnStripSimFinish = $("btn-strip-sim-finish");
+
+    dom.tournamentStandingsPanel = $("tournament-standings-panel");
+    dom.tournPayoutsSummary = $("tourn-payouts-summary");
+    dom.btnToggleStandings = $("btn-toggle-standings");
+    dom.tournStandingsBody = $("tourn-standings-body");
+
+    dom.cfgCashSeatsField = $("cfg-cash-seats-field");
+    dom.cfgCashStackField = $("cfg-cash-stack-field");
+    dom.tournamentCfgSection = $("tournament-cfg-section");
+    dom.cfgTournPlayers = $("cfg-tourn-players");
+    dom.cfgTournHpl = $("cfg-tourn-hpl");
+    dom.cfgTournRebuyCutoff = $("cfg-tourn-rebuy-cutoff");
+    dom.cfgTournMaxRebuys = $("cfg-tourn-max-rebuys");
+    dom.cfgTournBotRebuys = $("cfg-tourn-bot-rebuys");
+    dom.cfgTournUnlimRow = $("cfg-tourn-unlim-row");
+    dom.cfgTournHumanUnlimited = $("cfg-tourn-human-unlimited");
+
+    dom.tournamentRebuyModal = $("tournament-rebuy-modal");
+    dom.tournRebuySummary = $("tourn-rebuy-summary");
+    dom.tournRebuyMeta = $("tourn-rebuy-meta");
+    dom.tournRebuyError = $("tourn-rebuy-error");
+    dom.btnTournRebuyAccept = $("btn-tourn-rebuy-accept");
+    dom.btnTournRebuyDecline = $("btn-tourn-rebuy-decline");
+
+    dom.tournamentBustModal = $("tournament-bust-modal");
+    dom.btnCloseBustModal = $("btn-close-bust-modal");
+    dom.tournBustSummary = $("tourn-bust-summary");
+    dom.tournBustError = $("tourn-bust-error");
+    dom.btnTournSpectateRest = $("btn-tourn-spectate-rest");
+    dom.btnTournSimFinish = $("btn-tourn-sim-finish");
+
+    dom.tournamentResultsModal = $("tournament-results-modal");
+    dom.btnCloseTournResults = $("btn-close-tourn-results");
+    dom.tournChampionHeadline = $("tourn-champion-headline");
+    dom.tournHumanSummary = $("tourn-human-summary");
+    dom.tournResultsTbody = $("tourn-results-tbody");
+    dom.tournResultsError = $("tourn-results-error");
+    dom.btnTournDownloadHistory = $("btn-tourn-download-history");
+    dom.btnTournNew = $("btn-tourn-new");
   }
 
   function formatAmount(chips, bb) {
@@ -225,13 +297,18 @@
 
   function connectWebSocket() {
     closeWebSocket();
-    if (!state.sessionId || !state.seatToken) return;
+    const isTourn = state.sessionKind === "tournament";
+    const activeId = isTourn ? state.tournamentId : state.sessionId;
+    if (!activeId || !state.seatToken) return;
 
     const proto = window.location.protocol === "https:" ? "wss://" : "ws://";
+    const wsPath = isTourn
+      ? `/ws/tournaments/${encodeURIComponent(activeId)}`
+      : `/ws/sessions/${encodeURIComponent(activeId)}`;
     const url =
       proto +
       window.location.host +
-      `/ws/sessions/${encodeURIComponent(state.sessionId)}?token=${encodeURIComponent(state.seatToken)}`;
+      `${wsPath}?token=${encodeURIComponent(state.seatToken)}`;
 
     const ws = new WebSocket(url);
     state.ws = ws;
@@ -243,7 +320,10 @@
     ws.onmessage = function (event) {
       try {
         const msg = JSON.parse(event.data);
-        if (msg && msg.session_id === state.sessionId && typeof msg.state_version === "number") {
+        if (!msg || typeof msg.state_version !== "number") return;
+        if (isTourn && msg.tournament_id === state.tournamentId) {
+          applyClientState(msg);
+        } else if (!isTourn && msg.session_id === state.sessionId) {
           applyClientState(msg);
         }
       } catch (_err) {
@@ -253,7 +333,8 @@
 
     ws.onclose = function () {
       updateWsStatus(false);
-      if (state.sessionId && state.seatToken) {
+      const stillActive = isTourn ? state.tournamentId : state.sessionId;
+      if (stillActive && state.seatToken) {
         state.wsReconnectTimer = setTimeout(connectWebSocket, 1200);
       }
     };
@@ -263,8 +344,47 @@
     };
   }
 
+  function buildMoveKey(mv) {
+    if (!mv) return null;
+    return `${mv.round_number}:${mv.from_table_id}:${mv.from_seat}->${mv.to_table_id}:${mv.to_seat}:${mv.reason}`;
+  }
+
   function applyClientState(nextState) {
     if (!nextState) return;
+    const isTourn = nextState.session_kind === "tournament";
+    if (isTourn) {
+      if (
+        state.clientState &&
+        state.clientState.tournament_id === nextState.tournament_id &&
+        typeof nextState.state_version === "number" &&
+        nextState.state_version < state.clientState.state_version
+      ) {
+        return;
+      }
+      state.sessionKind = "tournament";
+      state.clientState = nextState;
+      if (nextState.status === "completed" && state.autoplayActive) {
+        stopAutoplay();
+      }
+      const mvKey = buildMoveKey(nextState.latest_human_move);
+      if (mvKey && mvKey !== state.lastHumanMoveKey) {
+        state.lastHumanMoveKey = mvKey;
+        state.dismissedMoveKey = null;
+      }
+      if (
+        nextState.shot_clock &&
+        nextState.shot_clock.enabled &&
+        typeof nextState.shot_clock.remaining_ms === "number"
+      ) {
+        state.shotClockRemainingSnapshotMs = nextState.shot_clock.remaining_ms;
+        state.shotClockAnchorPerfMs = performance.now();
+      } else {
+        state.shotClockRemainingSnapshotMs = null;
+      }
+      renderAll();
+      return;
+    }
+
     if (
       state.clientState &&
       state.clientState.session_id === nextState.session_id &&
@@ -274,6 +394,7 @@
       return;
     }
 
+    state.sessionKind = "session";
     state.clientState = nextState;
     if (nextState.game_over && state.autoplayActive) {
       stopAutoplay();
@@ -401,7 +522,8 @@
         const summary = winners
           .map((w) => {
             const cat = w.hand_category_label ? ` (${w.hand_category_label})` : "";
-            return `${w.player_id} wins ${formatAmount(seatWonAmount(w), cs.bb)}${cat}`;
+            const name = w.is_human ? "Hero" : (w.display_name || w.player_id);
+            return `${name} wins ${formatAmount(seatWonAmount(w), cs.bb)}${cat}`;
           })
           .join(" • ");
         dom.handResultText.textContent = summary;
@@ -501,7 +623,9 @@
 
       const nameRow = document.createElement("div");
       nameRow.className = "seat-name-row";
-      nameRow.textContent = seat.is_human ? `Hero (S${seat.seat_idx})` : seat.player_id;
+      nameRow.textContent = seat.is_human
+        ? `Hero (S${seat.seat_idx})`
+        : (seat.display_name || seat.player_id);
       box.appendChild(nameRow);
 
       const stackEl = document.createElement("div");
@@ -563,7 +687,7 @@
     const cs = state.clientState;
     const rawVal = dom.betInput.value;
     if (cs && rawVal !== "" && !Number.isNaN(Number(rawVal))) {
-      dom.btnRaiseSubmit.textContent = `Raise To ${formatAmount(Number(rawVal), cs.bb)}`;
+      dom.btnRaiseSubmit.textContent = `Raise To ${formatAmount(Number(rawVal), activeBb(cs))}`;
     } else {
       dom.btnRaiseSubmit.textContent = "Raise To";
     }
@@ -674,10 +798,15 @@
 
     const tick = () => {
       const cs = state.clientState;
-      if (!cs || !cs.shot_clock_sec || state.shotClockRemainingSnapshotMs === null) return;
+      if (!cs || state.shotClockRemainingSnapshotMs === null) return;
+      const durationSec =
+        cs.session_kind === "tournament"
+          ? (cs.shot_clock && cs.shot_clock.duration_sec)
+          : cs.shot_clock_sec;
+      if (!durationSec || durationSec <= 0) return;
       const elapsed = performance.now() - state.shotClockAnchorPerfMs;
       const remMs = Math.max(0, state.shotClockRemainingSnapshotMs - elapsed);
-      const totalMs = cs.shot_clock_sec * 1000;
+      const totalMs = durationSec * 1000;
       const pct = Math.max(0, Math.min(100, (remMs / totalMs) * 100));
       dom.shotClockBar.style.width = `${pct.toFixed(1)}%`;
       dom.shotClockText.textContent = `${(remMs / 1000).toFixed(1)}s`;
@@ -696,6 +825,24 @@
     dom.shotClockWrap.classList.add("hidden");
     updateShotClockLoop(false);
 
+    if (cs.session_kind === "tournament") {
+      const view = cs.viewed_table || {};
+      const anyLive = Array.isArray(cs.tables_overview)
+        ? cs.tables_overview.some((t) => Boolean(t && t.hand_in_progress))
+        : Boolean(view.hand_in_progress);
+      const isDone = cs.status === "completed";
+      const inRound = cs.status === "in_round";
+      dom.toggleRevealCards.checked = Boolean(cs.reveal_all_cards);
+      dom.toggleRevealCards.disabled = cs.mode !== "tournament_spectator";
+      dom.btnStepTurn.disabled = !inRound || !anyLive || isDone;
+      dom.btnAutoplay.disabled = isDone;
+      dom.btnSpectatorNextHand.textContent = isDone ? "Tournament Results" : "Next Round";
+      dom.btnSpectatorNextHand.classList.toggle("hidden", inRound);
+      dom.btnAutoplay.textContent = state.autoplayActive ? "Autoplay: Pause" : "Autoplay: Play";
+      return;
+    }
+
+    dom.toggleRevealCards.disabled = false;
     dom.toggleRevealCards.checked = Boolean(cs.reveal_all_cards);
     dom.btnStepTurn.disabled = !cs.hand_in_progress || Boolean(cs.game_over);
     dom.btnAutoplay.disabled = Boolean(cs.game_over);
@@ -772,7 +919,9 @@
   }
 
   function formatActionText(entry, bb) {
-    const actor = entry.is_human ? `Hero (S${entry.seat})` : entry.player_id;
+    const actor = entry.is_human
+      ? `Hero (S${entry.seat})`
+      : (entry.display_name || entry.player_id);
     const timeoutTag = entry.source === "shot_clock_timeout" ? " [TIMEOUT]" : "";
     let verb = entry.kind;
     if (entry.kind === "fold") verb = "folds";
@@ -892,9 +1041,454 @@
     dom.winnerModal.classList.add("hidden");
   }
 
+  function renderTournamentTopBar(cs, view) {
+    dom.appShell.classList.remove("benchmark-mode");
+    const deckStyle = state.uiPrefs.deckStyle || "2color";
+    dom.appShell.classList.toggle("deck-4color", deckStyle === "4color");
+    dom.appShell.classList.toggle("deck-2color", deckStyle !== "4color");
+    dom.deckStyleLabel.textContent = deckStyle === "4color" ? "4-Color" : "2-Color";
+
+    const isTournSpec = cs.mode === "tournament_spectator";
+    const hotkeysEnabled = Boolean(state.uiPrefs.hotkeysEnabled) && !isTournSpec;
+    dom.appShell.classList.toggle("hide-hotkeys", !hotkeysEnabled);
+    dom.hotkeysLabel.textContent = state.uiPrefs.hotkeysEnabled ? "ON" : "OFF";
+    dom.confirmAllinLabel.textContent = state.uiPrefs.confirmAllinModal ? "ON" : "OFF";
+
+    dom.toggleHotkeys.classList.toggle("hidden", isTournSpec);
+    dom.toggleConfirmAllin.classList.toggle("hidden", isTournSpec);
+
+    dom.modeBadge.textContent = isTournSpec ? "TOURN. SPEC" : "TOURNAMENT";
+    dom.modeBadge.className = "badge badge-mode mode-" + cs.mode;
+    dom.handBadge.textContent = `Round ${cs.round_number} \u2022 T${cs.viewed_table_id + 1}`;
+    dom.streetBadge.textContent = (view.street && view.street.name) || "PREFLOP";
+    dom.blindsBadge.textContent =
+      `${view.sb} / ${view.bb}` + (view.ante ? ` (${view.ante} BBA)` : "");
+    dom.unitsLabel.textContent = state.unitMode === "bb" ? "BB" : "Chips";
+  }
+
+  function renderTournamentStrip(cs) {
+    dom.tournamentStrip.classList.remove("hidden");
+    const bl = cs.blind_level || {};
+    const ri = cs.rebuy_info || {};
+    const pp = cs.prize_pool || {};
+    const standings = Array.isArray(cs.standings) ? cs.standings : [];
+    const activeCount = standings.filter((r) => r.active).length;
+
+    dom.tournRoundPill.textContent = `Round ${cs.round_number}`;
+    const anteTxt = bl.ante ? ` (${bl.ante} BBA)` : "";
+    dom.tournLevelPill.textContent =
+      `Lvl ${bl.level} \u2022 ${bl.sb}/${bl.bb}${anteTxt} \u2022 ${bl.hands_remaining_in_level} left`;
+
+    dom.tournRebuyPill.classList.remove("is-open", "is-closed");
+    if (ri.rebuy_max_level === 0) {
+      dom.tournRebuyPill.textContent = "No Re-buys";
+      dom.tournRebuyPill.classList.add("is-closed");
+    } else if (ri.is_open) {
+      dom.tournRebuyPill.textContent = `Re-buys Open (thru Lvl ${ri.rebuy_max_level})`;
+      dom.tournRebuyPill.classList.add("is-open");
+    } else {
+      dom.tournRebuyPill.textContent = "Re-buys Closed";
+      dom.tournRebuyPill.classList.add("is-closed");
+    }
+
+    dom.tournPlayersPill.textContent =
+      `${activeCount} / ${pp.total_entries || standings.length} Active \u2022 ${ri.total_rebuys || 0} Re-buys`;
+
+    const payouts = Array.isArray(pp.place_payouts) ? pp.place_payouts : [];
+    const topStr = payouts.slice(0, 3).map((amt, i) => `${i + 1}:${amt}`).join(" ");
+    dom.tournPoolPill.textContent =
+      `Pool: ${Number(pp.total_prize_pool || 0).toLocaleString("en-US")}` +
+      (topStr ? ` (${topStr})` : "");
+
+    dom.tournTableBar.innerHTML = "";
+    const tables = Array.isArray(cs.tables_overview) ? cs.tables_overview : [];
+    tables.forEach((tbl) => {
+      if (tbl.num_seated === 0 && tbl.table_id !== cs.viewed_table_id) {
+        return;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tourn-table-tab";
+      btn.dataset.testid = `tourn-table-tab-${tbl.table_id}`;
+      if (tbl.table_id === cs.viewed_table_id) btn.classList.add("is-active");
+      if (tbl.is_final_table) btn.classList.add("is-final");
+
+      const lbl = document.createElement("span");
+      lbl.textContent = `Table ${tbl.table_id + 1} (${tbl.num_seated})`;
+      btn.appendChild(lbl);
+
+      if (tbl.is_final_table) {
+        const ft = document.createElement("span");
+        ft.className = "tourn-table-ft-badge";
+        ft.textContent = "Final Table";
+        btn.appendChild(ft);
+      }
+      if (tbl.has_human) {
+        const you = document.createElement("span");
+        you.className = "tourn-table-you-badge";
+        you.textContent = "YOU";
+        btn.appendChild(you);
+      }
+      btn.addEventListener("click", () => handleSelectTournamentTable(tbl.table_id));
+      dom.tournTableBar.appendChild(btn);
+    });
+  }
+
+  function renderTournamentBanners(cs, view) {
+    const hs = cs.human_status || {};
+    const isPeeking =
+      cs.mode === "tournament" &&
+      hs.active &&
+      hs.table_id !== null &&
+      cs.viewed_table_id !== hs.table_id;
+
+    dom.tournPeekBanner.classList.toggle("hidden", !isPeeking);
+    if (isPeeking) {
+      const urgent = cs.status === "in_round";
+      dom.tournPeekBanner.classList.toggle("is-urgent", urgent);
+      dom.tournPeekText.textContent = urgent
+        ? `Peeking Table ${cs.viewed_table_id + 1} \u2014 Your Turn at Table ${hs.table_id + 1}!`
+        : `Peeking Table ${cs.viewed_table_id + 1} \u2014 Your seat is on Table ${hs.table_id + 1}`;
+      dom.btnReturnMyTable.textContent = `Return to My Table (Table ${hs.table_id + 1})`;
+    }
+
+    const mv = cs.latest_human_move;
+    const showTransfer = Boolean(
+      mv && state.lastHumanMoveKey && state.dismissedMoveKey !== state.lastHumanMoveKey
+    );
+    dom.tournTransferBanner.classList.toggle("hidden", !showTransfer);
+    if (showTransfer && mv) {
+      const stkStr = formatAmount(mv.stack, view.bb || 100);
+      if (mv.reason === "rebuy") {
+        dom.tournTransferText.textContent =
+          `Re-buy Seated: Placed at Table ${mv.to_table_id + 1}, Seat ${mv.to_seat} (Stack: ${stkStr})`;
+      } else {
+        dom.tournTransferText.textContent =
+          `Table Break / Rebalance: Moved from Table ${mv.from_table_id + 1} (Seat ${mv.from_seat}) to Table ${mv.to_table_id + 1}, Seat ${mv.to_seat} (Stack: ${stkStr})`;
+      }
+    }
+
+    const showPostBust = Boolean(
+      cs.mode === "tournament" && hs.eliminated && cs.status !== "completed"
+    );
+    dom.tournPostbustBanner.classList.toggle("hidden", !showPostBust);
+    if (showPostBust) {
+      dom.tournPostbustText.textContent =
+        `Eliminated (Round ${cs.round_number}) \u2014 Spectating Remaining Tables`;
+      dom.btnStripNextRound.classList.toggle("hidden", cs.status !== "round_complete");
+    }
+
+    const anyVisible = isPeeking || showTransfer || showPostBust;
+    dom.tournBanners.classList.toggle("hidden", !anyVisible);
+  }
+
+  function renderTournamentStandings(cs) {
+    dom.tournamentStandingsPanel.classList.remove("hidden");
+    const pp = cs.prize_pool || {};
+    const payouts = Array.isArray(pp.place_payouts) ? pp.place_payouts : [];
+    dom.tournPayoutsSummary.textContent =
+      payouts.length > 0 ? `Top ${payouts.length} Paid` : "";
+    dom.btnToggleStandings.textContent = state.standingsCollapsed ? "Show" : "Hide";
+    dom.tournStandingsBody.classList.toggle("hidden", state.standingsCollapsed);
+    if (state.standingsCollapsed) return;
+
+    dom.tournStandingsBody.innerHTML = "";
+    const standings = Array.isArray(cs.standings) ? cs.standings : [];
+    const viewBb = (cs.viewed_table && cs.viewed_table.bb) || 100;
+
+    standings.forEach((row) => {
+      const el = document.createElement("div");
+      el.className = "tourn-standing-row";
+      if (row.is_human) el.classList.add("is-human");
+      if (!row.active) el.classList.add("is-busted");
+
+      const placeEl = document.createElement("span");
+      placeEl.className = "tourn-standing-place";
+      placeEl.textContent = row.tied ? `T-${row.place}` : `#${row.place}`;
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "tourn-standing-name";
+      nameEl.textContent = row.is_human ? "Hero" : (row.display_name || row.player_id);
+
+      const metaEl = document.createElement("span");
+      metaEl.className = "tourn-standing-meta";
+      const rbTag = row.rebuys_used > 0 ? ` ${row.rebuys_used}R` : "";
+      if (row.active && row.table_id !== null) {
+        metaEl.textContent = `T${row.table_id + 1}${rbTag}`;
+      } else if (row.eliminated_round) {
+        metaEl.textContent = `Out R${row.eliminated_round}`;
+      } else {
+        metaEl.textContent = "Wait";
+      }
+
+      const stkEl = document.createElement("span");
+      stkEl.className = "tourn-standing-stack";
+      if (cs.status === "completed" && row.payout > 0) {
+        stkEl.textContent = `+$${row.payout}`;
+      } else if (row.active) {
+        stkEl.textContent = formatAmount(row.stack, viewBb);
+      } else {
+        stkEl.textContent = row.payout > 0 ? `$${row.payout}` : "Bust";
+      }
+
+      el.appendChild(placeEl);
+      el.appendChild(nameEl);
+      el.appendChild(metaEl);
+      el.appendChild(stkEl);
+      dom.tournStandingsBody.appendChild(el);
+    });
+  }
+
+  function renderTournamentControls(cs, view) {
+    const isTournSpec = cs.mode === "tournament_spectator";
+    dom.actionControls.classList.toggle("hidden", isTournSpec);
+    dom.spectatorControls.classList.toggle("hidden", !isTournSpec);
+
+    if (isTournSpec) {
+      renderSpectatorControls(cs);
+      return;
+    }
+
+    const legal = view.legal_actions;
+    const isHumanTurn = Boolean(
+      cs.status === "in_round" &&
+        view.hand_in_progress &&
+        legal &&
+        legal.actor_seat === view.human_seat
+    );
+    const mask = legal ? legal.action_mask : [false, false, false, false, false, false];
+    const buckets = (legal && legal.bucket_targets) || {};
+
+    setButtonDisabled(dom.btnFold, !isHumanTurn || !mask[0]);
+    setButtonDisabled(dom.btnCheckCall, !isHumanTurn || !mask[1]);
+    setButtonDisabled(dom.btnBet33, !isHumanTurn || !mask[2]);
+    setButtonDisabled(dom.btnBet75, !isHumanTurn || !mask[3]);
+    setButtonDisabled(dom.btnBetPot, !isHumanTurn || !mask[4]);
+    setButtonDisabled(dom.btnAllIn, !isHumanTurn || !mask[5]);
+
+    if (isHumanTurn && legal) {
+      dom.checkCallLabel.textContent =
+        legal.cost_to_call > 0
+          ? `Call ${formatAmount(legal.call_delta, view.bb)}`
+          : "Check";
+    } else {
+      dom.checkCallLabel.textContent = "Check / Call";
+    }
+
+    dom.bet33Val.textContent = mask[2] && buckets["2"] !== undefined ? formatAmount(buckets["2"], view.bb) : "";
+    dom.bet75Val.textContent = mask[3] && buckets["3"] !== undefined ? formatAmount(buckets["3"], view.bb) : "";
+    dom.betPotVal.textContent = mask[4] && buckets["4"] !== undefined ? formatAmount(buckets["4"], view.bb) : "";
+    dom.allInVal.textContent = mask[5] && buckets["5"] !== undefined ? formatAmount(buckets["5"], view.bb) : "";
+
+    const canRaise = Boolean(isHumanTurn && legal && legal.can_raise_open);
+    dom.betSlider.disabled = !canRaise;
+    dom.betInput.disabled = !canRaise;
+    setButtonDisabled(dom.btnRaiseSubmit, !canRaise);
+
+    if (canRaise && legal) {
+      const rangeKey = `t:${cs.tournament_id}:${cs.round_number}:${cs.state_version}:${legal.min_raise_to}:${legal.max_raise_to}`;
+      dom.betSlider.min = String(legal.min_raise_to);
+      dom.betSlider.max = String(legal.max_raise_to);
+      dom.betInput.min = String(legal.min_raise_to);
+      dom.betInput.max = String(legal.max_raise_to);
+      if (state.lastBetRangeKey !== rangeKey) {
+        state.lastBetRangeKey = rangeKey;
+        dom.betSlider.value = String(legal.min_raise_to);
+        dom.betInput.value = String(legal.min_raise_to);
+      }
+      updateRaiseButtonText();
+    } else {
+      state.lastBetRangeKey = null;
+      dom.betSlider.min = "0";
+      dom.betSlider.max = "0";
+      dom.betSlider.value = "0";
+      dom.betInput.min = "0";
+      dom.betInput.max = "0";
+      dom.betInput.value = "0";
+      dom.btnRaiseSubmit.textContent = "Raise To";
+    }
+
+    const hs = cs.human_status || {};
+    if (cs.status === "completed") {
+      dom.btnNextHand.classList.remove("hidden");
+      dom.btnNextHand.textContent = "Tournament Results";
+      const ch = cs.champion;
+      const chName = ch ? (ch.is_human ? "Hero" : ch.display_name) : "Winner";
+      setStatusMessage(`Tournament Complete \u2014 ${chName} Wins!`);
+    } else if (cs.status === "round_complete") {
+      dom.btnNextHand.classList.remove("hidden");
+      dom.btnNextHand.textContent = "Next Round";
+      setStatusMessage(
+        cs.last_timeout_applied
+          ? `Round ${cs.round_number} Complete (Timeout)`
+          : `Round ${cs.round_number} Complete`
+      );
+    } else if (cs.status === "awaiting_human_rebuy") {
+      dom.btnNextHand.classList.add("hidden");
+      setStatusMessage("Re-buy Decision Required");
+    } else {
+      dom.btnNextHand.classList.add("hidden");
+      if (isHumanTurn) {
+        setStatusMessage("Your Turn");
+      } else if (hs.active && cs.viewed_table_id !== hs.table_id) {
+        setStatusMessage(`Peeking Table ${cs.viewed_table_id + 1}`);
+      } else {
+        setStatusMessage("Bots Acting...");
+      }
+    }
+
+    const sc = cs.shot_clock || {};
+    const showClock = Boolean(
+      isHumanTurn && sc.enabled && sc.duration_sec > 0 && state.shotClockRemainingSnapshotMs !== null
+    );
+    dom.shotClockWrap.classList.toggle("hidden", !showClock);
+    updateShotClockLoop(showClock);
+  }
+
+  function renderTournamentModals(cs) {
+    // 1. Re-buy Modal
+    const showRebuy = cs.status === "awaiting_human_rebuy";
+    dom.tournamentRebuyModal.classList.toggle("hidden", !showRebuy);
+    if (showRebuy) {
+      const ri = cs.rebuy_info || {};
+      const bl = cs.blind_level || {};
+      const maxTxt = ri.human_unlimited_rebuys ? "Unlimited" : String(ri.max_rebuys_per_player);
+      dom.tournRebuySummary.textContent =
+        `You busted in Round ${cs.round_number}. Would you like to re-buy into the tournament?`;
+      dom.tournRebuyMeta.textContent =
+        `Blinds: ${bl.sb}/${bl.bb} (${bl.ante} BBA) \u2022 Re-buys Used: ${ri.human_rebuys_used} / ${maxTxt} \u2022 Cutoff: Lvl ${ri.rebuy_max_level}`;
+    }
+
+    // 2. Post-Bust Choice Modal (shown once upon human elimination)
+    const hs = cs.human_status || {};
+    const canShowBustChoice = Boolean(
+      cs.mode === "tournament" && hs.eliminated && cs.status !== "completed"
+    );
+    if (!canShowBustChoice) {
+      dom.tournamentBustModal.classList.add("hidden");
+    } else if (state.bustModalShownForTid !== cs.tournament_id) {
+      state.bustModalShownForTid = cs.tournament_id;
+      dom.tournBustError.classList.add("hidden");
+      dom.tournBustSummary.textContent =
+        `You were eliminated in Round ${cs.round_number}. Choose to spectate the remaining tables or simulate straight to the finish.`;
+      dom.tournamentBustModal.classList.remove("hidden");
+    }
+
+    // 3. Final Tournament Results Modal
+    if (cs.status !== "completed") {
+      dom.tournamentResultsModal.classList.add("hidden");
+      return;
+    }
+
+    const ch = cs.champion;
+    if (ch) {
+      dom.tournChampionHeadline.textContent = ch.is_human
+        ? "Hero Wins the Tournament!"
+        : `${ch.display_name} Wins the Tournament!`;
+    } else {
+      dom.tournChampionHeadline.textContent = "Tournament Complete!";
+    }
+
+    dom.tournHumanSummary.innerHTML = "";
+    const pp = cs.prize_pool || {};
+    const row = document.createElement("div");
+    row.className = "winner-stats-row";
+
+    const cardA = document.createElement("div");
+    cardA.className = "winner-stat-card";
+    const lblA = document.createElement("span");
+    lblA.className = "winner-stat-label";
+    lblA.textContent = hs.is_present ? "Your Final Place & Payout" : "Total Prize Pool";
+    const valA = document.createElement("span");
+    valA.className = "winner-stat-value";
+    if (hs.is_present) {
+      const hRow = (cs.standings || []).find((r) => r.is_human);
+      const pTxt = hRow && hRow.tied ? `T-${hs.finish_place}` : `#${hs.finish_place || "-"}`;
+      const net = hRow ? hRow.net_profit : 0;
+      const netStr = `${net >= 0 ? "+" : ""}${net}`;
+      valA.textContent = `${pTxt} \u2022 Prize $${hs.payout} (Net ${netStr})`;
+    } else {
+      valA.textContent = `$${pp.total_prize_pool || 0} (${pp.total_entries || 0} entries)`;
+    }
+    cardA.appendChild(lblA);
+    cardA.appendChild(valA);
+
+    const cardB = document.createElement("div");
+    cardB.className = "winner-stat-card";
+    const lblB = document.createElement("span");
+    lblB.className = "winner-stat-label";
+    lblB.textContent = "Rounds & Champion Prize";
+    const valB = document.createElement("span");
+    valB.className = "winner-stat-value";
+    valB.textContent = `${cs.round_number} Rounds \u2022 Champ $${ch ? ch.payout : 0}`;
+    cardB.appendChild(lblB);
+    cardB.appendChild(valB);
+
+    row.appendChild(cardA);
+    row.appendChild(cardB);
+    dom.tournHumanSummary.appendChild(row);
+
+    dom.tournResultsTbody.innerHTML = "";
+    (cs.standings || []).forEach((r) => {
+      const tr = document.createElement("tr");
+      if (r.is_human) tr.classList.add("is-human-row");
+
+      const placeTxt = r.tied ? `T-${r.place}-${r.place_end}` : `#${r.place}`;
+      const statusTxt = r.eliminated_round ? `Out R${r.eliminated_round}` : "Champion";
+      const netTxt = `${r.net_profit >= 0 ? "+" : ""}${r.net_profit}`;
+      const netCls = r.net_profit >= 0 ? "tourn-net-pos" : "tourn-net-neg";
+
+      [
+        placeTxt,
+        r.is_human ? "Hero" : (r.display_name || r.player_id),
+        `${r.buy_ins} (${r.rebuys_used}R)`,
+        statusTxt,
+        `$${r.payout}`,
+      ].forEach((txt) => {
+        const td = document.createElement("td");
+        td.textContent = txt;
+        tr.appendChild(td);
+      });
+      const netTd = document.createElement("td");
+      netTd.className = netCls;
+      netTd.textContent = netTxt;
+      tr.appendChild(netTd);
+
+      dom.tournResultsTbody.appendChild(tr);
+    });
+
+    if (state.tournResultsDismissedKey !== cs.tournament_id) {
+      dom.tournResultsError.classList.add("hidden");
+      dom.tournamentResultsModal.classList.remove("hidden");
+    }
+  }
+
   function renderAll() {
     const cs = state.clientState;
     if (!cs) return;
+    if (cs.session_kind === "tournament") {
+      dom.winnerModal.classList.add("hidden");
+      dom.botPolicyHud.classList.add("hidden");
+      const view = cs.viewed_table || {};
+      renderTournamentTopBar(cs, view);
+      renderTournamentStrip(cs);
+      renderTournamentBanners(cs, view);
+      renderBoardAndPot(view);
+      renderSeats(view);
+      renderTournamentControls(cs, view);
+      renderTournamentStandings(cs);
+      renderHistory(view);
+      renderTournamentModals(cs);
+      return;
+    }
+
+    dom.tournamentStrip.classList.add("hidden");
+    dom.tournBanners.classList.add("hidden");
+    dom.tournamentStandingsPanel.classList.add("hidden");
+    dom.tournamentRebuyModal.classList.add("hidden");
+    dom.tournamentBustModal.classList.add("hidden");
+    dom.tournamentResultsModal.classList.add("hidden");
+
     renderTopBar(cs);
     renderBoardAndPot(cs);
     renderSeats(cs);
@@ -905,28 +1499,38 @@
   }
 
   async function refreshState() {
-    if (!state.sessionId || !state.seatToken) return;
+    if (!state.seatToken) return;
     try {
-      const next = await apiRequest(
-        `/api/sessions/${encodeURIComponent(state.sessionId)}/state`
-      );
-      applyClientState(next);
+      if (state.sessionKind === "tournament" && state.tournamentId) {
+        const next = await apiRequest(
+          `/api/tournaments/${encodeURIComponent(state.tournamentId)}/state`
+        );
+        applyClientState(next);
+      } else if (state.sessionId) {
+        const next = await apiRequest(
+          `/api/sessions/${encodeURIComponent(state.sessionId)}/state`
+        );
+        applyClientState(next);
+      }
     } catch (_err) {
       // ignore transient poll error
     }
   }
 
   async function submitAction(payload) {
-    if (!state.sessionId || !state.seatToken || state.busyRequest) return;
+    if (!state.seatToken || state.busyRequest) return;
+    const isTourn = state.sessionKind === "tournament";
+    const activeId = isTourn ? state.tournamentId : state.sessionId;
+    if (!activeId) return;
+    const path = isTourn
+      ? `/api/tournaments/${encodeURIComponent(activeId)}/action`
+      : `/api/sessions/${encodeURIComponent(activeId)}/action`;
     state.busyRequest = true;
     try {
-      const res = await apiRequest(
-        `/api/sessions/${encodeURIComponent(state.sessionId)}/action`,
-        {
-          method: "POST",
-          body: payload,
-        }
-      );
+      const res = await apiRequest(path, {
+        method: "POST",
+        body: payload,
+      });
       if (res && res.state) {
         applyClientState(res.state);
       }
@@ -939,9 +1543,10 @@
 
   function maybeConfirmAndSubmit(payload, confirmLabel) {
     const cs = state.clientState;
-    const confirmEnabled = Boolean(
-      cs && cs.benchmark_settings && cs.benchmark_settings.confirm_allin_modal
-    );
+    const confirmEnabled =
+      cs && cs.session_kind === "tournament"
+        ? Boolean(state.uiPrefs.confirmAllinModal)
+        : Boolean(cs && cs.benchmark_settings && cs.benchmark_settings.confirm_allin_modal);
     if (confirmEnabled) {
       state.pendingAllInPayload = payload;
       dom.confirmAllinMessage.textContent = confirmLabel;
@@ -951,16 +1556,35 @@
     submitAction(payload);
   }
 
+  function activeLegalActions(cs) {
+    if (!cs) return null;
+    if (cs.session_kind === "tournament") {
+      return cs.status === "in_round" && cs.viewed_table && cs.viewed_table.hand_in_progress
+        ? cs.viewed_table.legal_actions
+        : null;
+    }
+    return cs.hand_in_progress ? cs.legal_actions : null;
+  }
+
+  function activeBb(cs) {
+    if (!cs) return 100;
+    if (cs.session_kind === "tournament") {
+      return (cs.viewed_table && cs.viewed_table.bb) || 100;
+    }
+    return cs.bb || 100;
+  }
+
   function handleDiscreteClick(actionIdx) {
     const cs = state.clientState;
-    if (!cs || !cs.hand_in_progress || !cs.legal_actions) return;
-    if (!cs.legal_actions.action_mask[actionIdx]) return;
+    const legal = activeLegalActions(cs);
+    if (!legal || !legal.action_mask[actionIdx]) return;
+    const bb = activeBb(cs);
 
     if (actionIdx === 5) {
-      const target = cs.legal_actions.bucket_targets["5"] || cs.legal_actions.max_raise_to;
+      const target = legal.bucket_targets["5"] || legal.max_raise_to;
       maybeConfirmAndSubmit(
         { discrete_action: 5 },
-        `Commit All-In to ${formatAmount(target, cs.bb)}?`
+        `Commit All-In to ${formatAmount(target, bb)}?`
       );
       return;
     }
@@ -969,9 +1593,9 @@
 
   async function handleRaiseSubmit() {
     const cs = state.clientState;
-    if (!cs || !cs.hand_in_progress || !cs.legal_actions) return;
-    const legal = cs.legal_actions;
-    if (!legal.can_raise_open) return;
+    const legal = activeLegalActions(cs);
+    if (!legal || !legal.can_raise_open) return;
+    const bb = activeBb(cs);
 
     const rawStr = String(dom.betInput.value).trim();
     const parsed = Number(rawStr);
@@ -981,21 +1605,23 @@
         `Invalid bet (${legal.min_raise_to}..${legal.max_raise_to})`,
         true
       );
-      await sendUiEvent({
-        event_type: "invalid_bet_input",
-        details: {
-          raw_value: rawStr,
-          min_raise_to: legal.min_raise_to,
-          max_raise_to: legal.max_raise_to,
-        },
-      });
+      if (state.sessionKind === "session") {
+        await sendUiEvent({
+          event_type: "invalid_bet_input",
+          details: {
+            raw_value: rawStr,
+            min_raise_to: legal.min_raise_to,
+            max_raise_to: legal.max_raise_to,
+          },
+        });
+      }
       return;
     }
 
     if (parsed === legal.max_raise_to) {
       maybeConfirmAndSubmit(
         { kind: "raise_to", raise_to: parsed },
-        `Commit All-In to ${formatAmount(parsed, cs.bb)}?`
+        `Commit All-In to ${formatAmount(parsed, bb)}?`
       );
       return;
     }
@@ -1003,7 +1629,31 @@
   }
 
   async function handleNextHand() {
-    if (!state.sessionId || !state.seatToken || state.busyRequest) return;
+    if (!state.seatToken || state.busyRequest) return;
+    if (state.sessionKind === "tournament" && state.tournamentId) {
+      const cs = state.clientState;
+      if (cs && cs.status === "completed") {
+        state.tournResultsDismissedKey = null;
+        renderTournamentModals(cs);
+        dom.tournamentResultsModal.classList.remove("hidden");
+        return;
+      }
+      state.busyRequest = true;
+      try {
+        const res = await apiRequest(
+          `/api/tournaments/${encodeURIComponent(state.tournamentId)}/next_round`,
+          { method: "POST" }
+        );
+        if (res && res.state) applyClientState(res.state);
+      } catch (err) {
+        setStatusMessage(err.message || "Unable to start next round", true);
+      } finally {
+        state.busyRequest = false;
+      }
+      return;
+    }
+
+    if (!state.sessionId) return;
     if (state.clientState && state.clientState.game_over) {
       state.winnerModalDismissedKey = null;
       renderWinnerModal(state.clientState);
@@ -1091,7 +1741,30 @@
   }
 
   async function handleSpectatorStep() {
-    if (!state.sessionId || !state.seatToken || state.busyRequest) return;
+    if (!state.seatToken || state.busyRequest) return;
+    if (state.sessionKind === "tournament" && state.tournamentId) {
+      state.busyRequest = true;
+      try {
+        const cs = state.clientState;
+        const viewTid =
+          cs && cs.viewed_table && cs.viewed_table.hand_in_progress
+            ? cs.viewed_table.table_id
+            : null;
+        const res = await apiRequest(
+          `/api/tournaments/${encodeURIComponent(state.tournamentId)}/step`,
+          { method: "POST", body: { table_id: viewTid } }
+        );
+        if (res && res.state) applyClientState(res.state);
+      } catch (err) {
+        setStatusMessage(err.message || "Step failed", true);
+        stopAutoplay();
+      } finally {
+        state.busyRequest = false;
+      }
+      return;
+    }
+
+    if (!state.sessionId) return;
     state.busyRequest = true;
     try {
       const res = await apiRequest(
@@ -1122,11 +1795,35 @@
 
   async function autoplayTick() {
     if (!state.autoplayActive || !state.clientState) return;
-    if (state.clientState.game_over) {
+    const cs = state.clientState;
+    if (cs.session_kind === "tournament") {
+      if (cs.status === "completed") {
+        stopAutoplay();
+        return;
+      }
+      if (cs.status === "in_round") {
+        await handleSpectatorStep();
+      } else if (cs.status === "round_complete") {
+        await handleNextHand();
+      }
+      if (!state.autoplayActive || (state.clientState && state.clientState.status === "completed")) {
+        stopAutoplay();
+        return;
+      }
+      const delay = Number(dom.autoplaySpeed.value) || 500;
+      const waitMs =
+        state.clientState && state.clientState.status !== "in_round"
+          ? Math.max(delay, 900)
+          : delay;
+      state.autoplayTimer = setTimeout(autoplayTick, waitMs);
+      return;
+    }
+
+    if (cs.game_over) {
       stopAutoplay();
       return;
     }
-    if (state.clientState.hand_in_progress) {
+    if (cs.hand_in_progress) {
       await handleSpectatorStep();
     } else {
       await handleNextHand();
@@ -1141,7 +1838,8 @@
   }
 
   function toggleAutoplay() {
-    if (state.clientState && state.clientState.game_over) {
+    const cs = state.clientState;
+    if (cs && ((cs.session_kind === "tournament" && cs.status === "completed") || cs.game_over)) {
       stopAutoplay();
       return;
     }
@@ -1154,6 +1852,140 @@
       }
       autoplayTick();
     }
+  }
+
+  async function handleSelectTournamentTable(tableId) {
+    if (state.sessionKind !== "tournament" || !state.tournamentId || !state.seatToken) return;
+    if (state.busyRequest) return;
+    state.busyRequest = true;
+    try {
+      const res = await apiRequest(
+        `/api/tournaments/${encodeURIComponent(state.tournamentId)}/view_table`,
+        { method: "POST", body: { table_id: tableId } }
+      );
+      if (res && res.state) applyClientState(res.state);
+    } catch (err) {
+      setStatusMessage(err.message || "Unable to switch table", true);
+    } finally {
+      state.busyRequest = false;
+    }
+  }
+
+  async function handleTournamentRebuy(accept) {
+    if (!state.tournamentId || !state.seatToken || state.busyRequest) return;
+    dom.tournRebuyError.classList.add("hidden");
+    state.busyRequest = true;
+    try {
+      const res = await apiRequest(
+        `/api/tournaments/${encodeURIComponent(state.tournamentId)}/rebuy`,
+        { method: "POST", body: { accept: Boolean(accept) } }
+      );
+      if (res && res.state) applyClientState(res.state);
+    } catch (err) {
+      dom.tournRebuyError.textContent = err.message || "Re-buy request failed";
+      dom.tournRebuyError.classList.remove("hidden");
+    } finally {
+      state.busyRequest = false;
+    }
+  }
+
+  async function handleTournamentSimulateToFinish() {
+    if (!state.tournamentId || !state.seatToken || state.busyRequest) return;
+    dom.tournBustError.classList.add("hidden");
+    state.busyRequest = true;
+    try {
+      const res = await apiRequest(
+        `/api/tournaments/${encodeURIComponent(state.tournamentId)}/simulate_to_finish`,
+        { method: "POST", body: {} }
+      );
+      dom.tournamentBustModal.classList.add("hidden");
+      if (res && res.state) applyClientState(res.state);
+    } catch (err) {
+      const msg = err.message || "Failed to simulate tournament";
+      dom.tournBustError.textContent = msg;
+      dom.tournBustError.classList.remove("hidden");
+      setStatusMessage(msg, true);
+    } finally {
+      state.busyRequest = false;
+    }
+  }
+
+  async function handleDownloadTournamentHistory() {
+    if (!state.tournamentId || !state.seatToken || state.busyRequest) return;
+    dom.tournResultsError.classList.add("hidden");
+    state.busyRequest = true;
+    try {
+      const resp = await fetch(
+        `/api/tournaments/${encodeURIComponent(state.tournamentId)}/history?format=txt`,
+        {
+          method: "GET",
+          headers: { "X-Seat-Token": state.seatToken },
+        }
+      );
+      if (!resp.ok) {
+        throw new Error(`Download failed (HTTP ${resp.status})`);
+      }
+      const text = await resp.text();
+      const filename = `pokerguac_tournament_${state.tournamentId.slice(0, 8)}.txt`;
+      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+      dom.tournResultsError.textContent = err.message || "Failed to download tournament history";
+      dom.tournResultsError.classList.remove("hidden");
+    } finally {
+      state.busyRequest = false;
+    }
+  }
+
+  async function createNewTournament(config) {
+    stopAutoplay();
+    const isSpec = config.mode === "tournament_spectator";
+    const payload = {
+      mode: config.mode,
+      num_players: config.num_players,
+      max_seats: 9,
+      starting_stack: 10_000,
+      buy_in: 100,
+      hands_per_level: config.hands_per_level,
+      rebuy_max_level: config.rebuy_max_level,
+      max_rebuys_per_player: config.max_rebuys_per_player,
+      allow_bot_rebuys: config.allow_bot_rebuys,
+      human_unlimited_rebuys: isSpec ? false : config.human_unlimited_rebuys,
+      bot_lineup: config.bot_lineup,
+      shot_clock_sec: isSpec ? null : config.shot_clock_sec,
+      reveal_all_cards: isSpec ? Boolean(config.reveal_all_cards) : false,
+    };
+
+    const res = await apiRequest("/api/tournaments", {
+      method: "POST",
+      headers: {},
+      body: payload,
+    });
+    state.sessionKind = "tournament";
+    state.sessionId = null;
+    state.tournamentId = res.tournament_id;
+    state.seatToken = res.seat_token;
+    state.uiPrefs.deckStyle = config.deck_style || "2color";
+    state.uiPrefs.hotkeysEnabled = config.hotkeys_enabled !== false;
+    state.uiPrefs.confirmAllinModal = Boolean(config.confirm_allin_modal);
+    state.lastHumanMoveKey = null;
+    state.dismissedMoveKey = null;
+    state.bustModalShownForTid = null;
+    state.tournResultsDismissedKey = null;
+    state.winnerModalDismissedKey = null;
+    state.lastBetRangeKey = null;
+    state.lastHistoryCount = -1;
+    dom.winnerModal.classList.add("hidden");
+    dom.tournamentResultsModal.classList.add("hidden");
+    applyClientState(res.state);
+    connectWebSocket();
   }
 
   async function createNewSession(config) {
@@ -1183,26 +2015,38 @@
       headers: {},
       body: payload,
     });
+    state.sessionKind = "session";
+    state.tournamentId = null;
     state.sessionId = res.session_id;
     state.seatToken = res.seat_token;
     state.winnerModalDismissedKey = null;
     state.lastBetRangeKey = null;
     state.lastHistoryCount = -1;
     dom.winnerModal.classList.add("hidden");
+    dom.tournamentResultsModal.classList.add("hidden");
     applyClientState(res.state);
     connectWebSocket();
   }
 
-  function openNewTableModal() {
+  function openNewTableModal(preferredMode = null) {
     const cs = state.clientState;
-    if (cs) {
+    if (preferredMode) {
+      dom.cfgMode.value = preferredMode;
+    } else if (cs) {
       dom.cfgMode.value = cs.mode;
+    }
+    if (cs && cs.session_kind !== "tournament") {
       dom.cfgNumPlayers.value = String(cs.num_players);
       dom.cfgStackBb.value = String(Math.max(10, Math.round(cs.starting_stack / cs.bb)));
       dom.cfgShotClock.value = String(cs.shot_clock_sec || 0);
       dom.cfgDeckStyle.value = (cs.benchmark_settings && cs.benchmark_settings.deck_style) || "2color";
       dom.cfgHotkeys.checked = Boolean(cs.benchmark_settings && cs.benchmark_settings.hotkeys_enabled);
       dom.cfgConfirmAllin.checked = Boolean(cs.benchmark_settings && cs.benchmark_settings.confirm_allin_modal);
+      dom.cfgRevealCards.checked = Boolean(cs.reveal_all_cards);
+    } else if (cs && cs.session_kind === "tournament") {
+      dom.cfgDeckStyle.value = state.uiPrefs.deckStyle || "2color";
+      dom.cfgHotkeys.checked = Boolean(state.uiPrefs.hotkeysEnabled);
+      dom.cfgConfirmAllin.checked = Boolean(state.uiPrefs.confirmAllinModal);
       dom.cfgRevealCards.checked = Boolean(cs.reveal_all_cards);
     }
     syncModalModeFields();
@@ -1211,7 +2055,19 @@
   }
 
   function syncModalModeFields() {
-    const isSpec = dom.cfgMode.value === "spectator";
+    const mode = dom.cfgMode.value;
+    const isTourn = mode === "tournament" || mode === "tournament_spectator";
+    const isSpec = mode === "spectator" || mode === "tournament_spectator";
+
+    dom.cfgCashSeatsField.classList.toggle("hidden", isTourn);
+    dom.cfgCashStackField.classList.toggle("hidden", isTourn);
+    dom.tournamentCfgSection.classList.toggle("hidden", !isTourn);
+
+    const humanPlayingTourn = mode === "tournament";
+    dom.cfgTournHumanUnlimited.disabled = !humanPlayingTourn;
+    dom.cfgTournUnlimRow.style.opacity = humanPlayingTourn ? "1" : "0.45";
+    if (!humanPlayingTourn) dom.cfgTournHumanUnlimited.checked = false;
+
     dom.cfgRevealCards.disabled = !isSpec;
     dom.cfgRevealRow.style.opacity = isSpec ? "1" : "0.45";
     if (!isSpec) dom.cfgRevealCards.checked = false;
@@ -1220,10 +2076,12 @@
     dom.cfgBotCustom.classList.toggle("hidden", !isCustom);
   }
 
-  function resolveBotLineupFromModal() {
+  function resolveBotLineupFromModal(isTournament = false) {
     const preset = dom.cfgBotPreset.value;
     if (preset === "mixed") {
-      return ["tag", "lag", "nit", "calling_station", "random"];
+      return isTournament
+        ? ["tag", "lag", "nit", "equity", "calling_station"]
+        : ["tag", "lag", "nit", "calling_station", "random"];
     }
     if (preset === "custom") {
       const parts = dom.cfgBotCustom.value
@@ -1322,8 +2180,20 @@
       dom.autoplaySpeedLabel.textContent = `${dom.autoplaySpeed.value}ms`;
     });
     dom.toggleRevealCards.addEventListener("change", async () => {
-      if (!state.sessionId || !state.seatToken) return;
+      if (!state.seatToken) return;
       try {
+        if (state.sessionKind === "tournament" && state.tournamentId) {
+          const res = await apiRequest(
+            `/api/tournaments/${encodeURIComponent(state.tournamentId)}/spectator_config`,
+            {
+              method: "POST",
+              body: { reveal_all_cards: dom.toggleRevealCards.checked },
+            }
+          );
+          if (res && res.state) applyClientState(res.state);
+          return;
+        }
+        if (!state.sessionId) return;
         const res = await apiRequest(
           `/api/sessions/${encodeURIComponent(state.sessionId)}/spectator_config`,
           {
@@ -1346,6 +2216,11 @@
     dom.toggleDeckStyle.addEventListener("click", async () => {
       const cs = state.clientState;
       if (!cs) return;
+      if (cs.session_kind === "tournament") {
+        state.uiPrefs.deckStyle = state.uiPrefs.deckStyle === "2color" ? "4color" : "2color";
+        renderAll();
+        return;
+      }
       const cur = (cs.benchmark_settings && cs.benchmark_settings.deck_style) || "2color";
       const next = cur === "2color" ? "4color" : "2color";
       await sendUiEvent({ event_type: "deck_style", deck_style: next });
@@ -1355,6 +2230,11 @@
     dom.toggleHotkeys.addEventListener("click", async () => {
       const cs = state.clientState;
       if (!cs) return;
+      if (cs.session_kind === "tournament") {
+        state.uiPrefs.hotkeysEnabled = !state.uiPrefs.hotkeysEnabled;
+        renderAll();
+        return;
+      }
       const cur = Boolean(cs.benchmark_settings && cs.benchmark_settings.hotkeys_enabled);
       await sendUiEvent({ event_type: "hotkeys_enabled", hotkeys_enabled: !cur });
       await refreshState();
@@ -1363,13 +2243,53 @@
     dom.toggleConfirmAllin.addEventListener("click", async () => {
       const cs = state.clientState;
       if (!cs) return;
+      if (cs.session_kind === "tournament") {
+        state.uiPrefs.confirmAllinModal = !state.uiPrefs.confirmAllinModal;
+        renderAll();
+        return;
+      }
       const cur = Boolean(cs.benchmark_settings && cs.benchmark_settings.confirm_allin_modal);
       await sendUiEvent({ event_type: "confirm_allin_modal", confirm_allin_modal: !cur });
       await refreshState();
     });
 
+    // Tournament controls & modals
+    dom.btnReturnMyTable.addEventListener("click", () => {
+      const hs = state.clientState && state.clientState.human_status;
+      if (hs && hs.table_id !== null && hs.table_id !== undefined) {
+        handleSelectTournamentTable(hs.table_id);
+      }
+    });
+    dom.btnDismissTransfer.addEventListener("click", () => {
+      state.dismissedMoveKey = state.lastHumanMoveKey;
+      renderAll();
+    });
+    dom.btnToggleStandings.addEventListener("click", () => {
+      state.standingsCollapsed = !state.standingsCollapsed;
+      if (state.clientState && state.clientState.session_kind === "tournament") {
+        renderTournamentStandings(state.clientState);
+      }
+    });
+    dom.btnStripNextRound.addEventListener("click", handleNextHand);
+    dom.btnStripSimFinish.addEventListener("click", handleTournamentSimulateToFinish);
+    dom.btnTournRebuyAccept.addEventListener("click", () => handleTournamentRebuy(true));
+    dom.btnTournRebuyDecline.addEventListener("click", () => handleTournamentRebuy(false));
+    dom.btnCloseBustModal.addEventListener("click", () => dom.tournamentBustModal.classList.add("hidden"));
+    dom.btnTournSpectateRest.addEventListener("click", () => dom.tournamentBustModal.classList.add("hidden"));
+    dom.btnTournSimFinish.addEventListener("click", handleTournamentSimulateToFinish);
+    dom.btnCloseTournResults.addEventListener("click", () => {
+      if (state.tournamentId) state.tournResultsDismissedKey = state.tournamentId;
+      dom.tournamentResultsModal.classList.add("hidden");
+    });
+    dom.btnTournDownloadHistory.addEventListener("click", handleDownloadTournamentHistory);
+    dom.btnTournNew.addEventListener("click", () => {
+      if (state.tournamentId) state.tournResultsDismissedKey = state.tournamentId;
+      dom.tournamentResultsModal.classList.add("hidden");
+      openNewTableModal("tournament");
+    });
+
     // New Table modal
-    dom.btnNewTable.addEventListener("click", openNewTableModal);
+    dom.btnNewTable.addEventListener("click", () => openNewTableModal(null));
     dom.btnCloseModal.addEventListener("click", () => dom.newTableModal.classList.add("hidden"));
     dom.btnCancelModal.addEventListener("click", () => dom.newTableModal.classList.add("hidden"));
     dom.cfgMode.addEventListener("change", syncModalModeFields);
@@ -1379,13 +2299,41 @@
       ev.preventDefault();
       dom.modalError.classList.add("hidden");
       const mode = dom.cfgMode.value;
-      const numPlayers = Math.max(2, Math.min(9, parseInt(dom.cfgNumPlayers.value, 10) || 6));
-      const stackBb = Math.max(10, parseInt(dom.cfgStackBb.value, 10) || 100);
       const scVal = parseInt(dom.cfgShotClock.value, 10);
       const shotClock = Number.isFinite(scVal) && scVal > 0 ? scVal : null;
-      const botTypes = resolveBotLineupFromModal();
 
       try {
+        if (mode === "tournament" || mode === "tournament_spectator") {
+          const numPlayers = Math.max(12, Math.min(72, parseInt(dom.cfgTournPlayers.value, 10) || 18));
+          const hpl = Math.max(1, Math.min(500, parseInt(dom.cfgTournHpl.value, 10) || 10));
+          const cutoffRaw = dom.cfgTournRebuyCutoff.value;
+          const rebuyMaxLevel = cutoffRaw === "auto" ? null : parseInt(cutoffRaw, 10);
+          const maxRebuys = Math.max(0, Math.min(20, parseInt(dom.cfgTournMaxRebuys.value, 10) || 0));
+          const botLineup = resolveBotLineupFromModal(true);
+
+          await createNewTournament({
+            mode,
+            num_players: numPlayers,
+            hands_per_level: hpl,
+            rebuy_max_level: rebuyMaxLevel,
+            max_rebuys_per_player: maxRebuys,
+            allow_bot_rebuys: dom.cfgTournBotRebuys.checked,
+            human_unlimited_rebuys: dom.cfgTournHumanUnlimited.checked,
+            bot_lineup: botLineup,
+            shot_clock_sec: shotClock,
+            deck_style: dom.cfgDeckStyle.value,
+            hotkeys_enabled: dom.cfgHotkeys.checked,
+            confirm_allin_modal: dom.cfgConfirmAllin.checked,
+            reveal_all_cards: dom.cfgRevealCards.checked,
+          });
+          dom.newTableModal.classList.add("hidden");
+          return;
+        }
+
+        const numPlayers = Math.max(2, Math.min(9, parseInt(dom.cfgNumPlayers.value, 10) || 6));
+        const stackBb = Math.max(10, parseInt(dom.cfgStackBb.value, 10) || 100);
+        const botTypes = resolveBotLineupFromModal(false);
+
         await createNewSession({
           mode,
           num_players: numPlayers,
@@ -1438,12 +2386,28 @@
         }
         return;
       }
+      if (!dom.tournamentResultsModal.classList.contains("hidden")) {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          if (state.tournamentId) state.tournResultsDismissedKey = state.tournamentId;
+          dom.tournamentResultsModal.classList.add("hidden");
+        }
+        return;
+      }
 
       const cs = state.clientState;
-      if (!cs || cs.game_over || cs.mode === "spectator") return;
-      if (!cs.benchmark_settings || !cs.benchmark_settings.hotkeys_enabled) return;
+      if (!cs) return;
+      if (cs.session_kind === "tournament") {
+        if (cs.status !== "in_round" || cs.mode === "tournament_spectator") return;
+        if (!state.uiPrefs.hotkeysEnabled) return;
+      } else {
+        if (cs.game_over || cs.mode === "spectator") return;
+        if (!cs.benchmark_settings || !cs.benchmark_settings.hotkeys_enabled) return;
+      }
       if (!dom.newTableModal.classList.contains("hidden")) return;
       if (!dom.confirmAllinModal.classList.contains("hidden")) return;
+      if (!dom.tournamentRebuyModal.classList.contains("hidden")) return;
+      if (!dom.tournamentBustModal.classList.contains("hidden")) return;
 
       const activeTag = document.activeElement ? document.activeElement.tagName : "";
       if (activeTag === "INPUT" || activeTag === "SELECT" || activeTag === "TEXTAREA") {
@@ -1486,30 +2450,27 @@
 
     const params = new URLSearchParams(window.location.search);
     const paramMode = params.get("mode");
-    const mode =
-      paramMode === "benchmark" || paramMode === "spectator" || paramMode === "play"
-        ? paramMode
-        : "play";
-
     const existingSid = params.get("session_id");
+    const existingTid = params.get("tournament_id");
     const existingToken = params.get("token");
 
-    if (existingSid && existingToken) {
-      state.sessionId = existingSid;
+    if (existingTid && existingToken) {
+      state.sessionKind = "tournament";
+      state.tournamentId = existingTid;
       state.seatToken = existingToken;
       await refreshState();
       connectWebSocket();
       return;
     }
 
-    const numPlayersParam = parseInt(params.get("num_players") || "", 10);
-    const numPlayers =
-      Number.isFinite(numPlayersParam) && numPlayersParam >= 2 && numPlayersParam <= 9
-        ? numPlayersParam
-        : 6;
-
-    const stackBbParam = parseInt(params.get("stack_bb") || "", 10);
-    const stackBb = Number.isFinite(stackBbParam) && stackBbParam >= 10 ? stackBbParam : 100;
+    if (existingSid && existingToken) {
+      state.sessionKind = "session";
+      state.sessionId = existingSid;
+      state.seatToken = existingToken;
+      await refreshState();
+      connectWebSocket();
+      return;
+    }
 
     const deckParam = params.get("deck_style");
     const deckStyle = deckParam === "4color" ? "4color" : "2color";
@@ -1520,6 +2481,61 @@
     const confirmParam = params.get("confirm_allin");
     const confirmAllin = confirmParam === "1" || confirmParam === "true";
 
+    const shotClockParam = params.get("shot_clock");
+    let shotClockSec;
+    if (shotClockParam !== null) {
+      const parsedSc = parseInt(shotClockParam, 10);
+      shotClockSec = Number.isFinite(parsedSc) && parsedSc > 0 ? parsedSc : null;
+    }
+
+    if (paramMode === "tournament" || paramMode === "tournament_spectator") {
+      const npParam = parseInt(params.get("num_players") || "", 10);
+      const numPlayers = Number.isFinite(npParam) && npParam >= 12 && npParam <= 72 ? npParam : 18;
+      const hplParam = parseInt(params.get("hands_per_level") || "", 10);
+      const hpl = Number.isFinite(hplParam) && hplParam >= 1 && hplParam <= 500 ? hplParam : 10;
+      const revealParam = params.get("reveal");
+      const revealCards = paramMode === "tournament_spectator" && (revealParam === "1" || revealParam === "true");
+      const botsParam = params.get("bots");
+      const botLineup = botsParam
+        ? botsParam.split(",").map((s) => s.trim()).filter(Boolean)
+        : ["tag", "lag", "nit", "equity", "calling_station"];
+
+      try {
+        await createNewTournament({
+          mode: paramMode,
+          num_players: numPlayers,
+          hands_per_level: hpl,
+          rebuy_max_level: null,
+          max_rebuys_per_player: 2,
+          allow_bot_rebuys: true,
+          human_unlimited_rebuys: false,
+          bot_lineup: botLineup,
+          shot_clock_sec: shotClockSec ?? null,
+          deck_style: deckStyle,
+          hotkeys_enabled: hotkeysEnabled,
+          confirm_allin_modal: confirmAllin,
+          reveal_all_cards: revealCards,
+        });
+      } catch (err) {
+        setStatusMessage(err.message || "Failed to initialize tournament", true);
+      }
+      return;
+    }
+
+    const mode =
+      paramMode === "benchmark" || paramMode === "spectator" || paramMode === "play"
+        ? paramMode
+        : "play";
+
+    const numPlayersParam = parseInt(params.get("num_players") || "", 10);
+    const numPlayers =
+      Number.isFinite(numPlayersParam) && numPlayersParam >= 2 && numPlayersParam <= 9
+        ? numPlayersParam
+        : 6;
+
+    const stackBbParam = parseInt(params.get("stack_bb") || "", 10);
+    const stackBb = Number.isFinite(stackBbParam) && stackBbParam >= 10 ? stackBbParam : 100;
+
     const revealParam = params.get("reveal");
     const revealCards = mode === "spectator" && (revealParam === "1" || revealParam === "true");
 
@@ -1527,13 +2543,6 @@
     const botTypes = botsParam
       ? botsParam.split(",").map((s) => s.trim()).filter(Boolean)
       : defaultBotsForAutoCreate();
-
-    const shotClockParam = params.get("shot_clock");
-    let shotClockSec;
-    if (shotClockParam !== null) {
-      const parsedSc = parseInt(shotClockParam, 10);
-      shotClockSec = Number.isFinite(parsedSc) && parsedSc > 0 ? parsedSc : null;
-    }
 
     try {
       await createNewSession({

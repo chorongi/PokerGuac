@@ -231,37 +231,37 @@ Every phase is gated on automated invariants:
 *Git Workflow:* Each phase is developed on its own feature branch (`phase-0-scaffold`, `phase-1-core`, `phase-2-envs`, `phase-3-agents`, `phase-4-app`), pushed to `origin` for a GitHub Pull Request, and immediately branched forward to the next phase without blocking on PR review.
 
 ### Phase 0 (`phase-0-scaffold`): Git History Cleanup, Legacy Removal & `v2` Scaffold
-- [ ] Commit the 5 staged `v1` WIP files as historical snapshot `chore(v1): archive final WIP v1 state before v2 rewrite`.
-- [ ] Remove legacy `v1` code (`pokerguac/{poker,poker_arcade,manager,poker_engine.py,config.py,trainer.py}`, `play_vs_agent.py`, `requirements.txt`, old `tests/test_*.py`, `assets/.gitignore`), un-ignore and track `assets/poker_deck/*.png` (`53` PNGs), and commit `PLAN.md` + `DECISIONS.md`.
-- [ ] Create `pyproject.toml`, install required packages in conda env `poker` (CUDA `torch`, `lightning`, `comet_ml`, `pytest`, `gymnasium`, `pettingzoo`, `fastapi`, `uvicorn[standard]`, `httpx`), scaffold `pokerguac/{core,envs,agents,eval,app}` + `tests/test_smoke.py`, verify, and push `origin/phase-0-scaffold`.
+- [x] Commit the 5 staged `v1` WIP files as historical snapshot `chore(v1): archive final WIP v1 state before v2 rewrite`.
+- [x] Remove legacy `v1` code (`pokerguac/{poker,poker_arcade,manager,poker_engine.py,config.py,trainer.py}`, `play_vs_agent.py`, `requirements.txt`, old `tests/test_*.py`, `assets/.gitignore`), un-ignore and track `assets/poker_deck/*.png` (`53` PNGs), and commit `PLAN.md` + `DECISIONS.md`.
+- [x] Create `pyproject.toml`, install required packages in conda env `poker` (CUDA `torch`, `lightning`, `comet_ml`, `pytest`, `gymnasium`, `pettingzoo`, `fastapi`, `uvicorn[standard]`, `httpx`), scaffold `pokerguac/{core,envs,agents,eval,app}` + `tests/test_smoke.py`, verify, and push `origin/phase-0-scaffold`.
 
 ### Phase 1 (`phase-1-core`): High-Speed 2–9 Max Headless Engine (`pokerguac/core/`)
-- [ ] Implement integer card encoding (`0..51`) and self-contained lookup-table 7-card hand evaluator (`core/cards.py`).
-- [ ] Implement exact integer pot & multi-way side-pot solver (`core/pots.py`, default `SB=50, BB=100, stack=10,000`).
-- [ ] Implement 2–9 seat NLHE state machine (`core/state.py`, `core/engine.py`) supporting HU, 6-Max, and 9-Max, discrete RL actions, raw chip raises, and hand-boundary tournament hooks (`seat_player`, `unseat_player`, `set_blinds`, dead-button rules).
-- [ ] Pass 50,000-hand zero-sum, side-pot, evaluator equivalence/bug-regression, and throughput tests; push `origin/phase-1-core`.
+- [x] Implement integer card encoding (`0..51`) and self-contained lookup-table 7-card hand evaluator (`core/cards.py`).
+- [x] Implement exact integer pot & multi-way side-pot solver (`core/pots.py`, default `SB=50, BB=100, stack=10,000`).
+- [x] Implement 2–9 seat NLHE state machine (`core/state.py`, `core/engine.py`) supporting HU, 6-Max, and 9-Max, discrete RL actions, raw chip raises, and hand-boundary tournament hooks (`seat_player`, `unseat_player`, `set_blinds`, dead-button rules).
+- [x] Pass 50,000-hand zero-sum, side-pot, evaluator equivalence/bug-regression, and throughput tests; push `origin/phase-1-core`.
 
 ### Phase 2 (`phase-2-envs`): PettingZoo `AECEnv`, `Gymnasium` Wrapper & Visual Stub (`pokerguac/envs/`)
-- [ ] Implement universal 268-dim 9-seat ego-centric encoder & dynamic boolean `action_mask` (`envs/encoder.py`).
-- [ ] Implement `PokerGuacAECEnv` (`envs/aec_env.py`) and single-agent `PokerGuacGymEnv` (`envs/gym_env.py`).
-- [ ] Implement fast `LeducHoldem` sanity environment (`envs/leduc.py`).
-- [ ] Add Phase 6 Computer-Use protocol contract (`envs/visual/protocol.py`).
-- [ ] Pass PettingZoo `api_test` across 2p, 6p, and 9p + 100k-step mask compliance test; push `origin/phase-2-envs`.
+- [x] Implement universal 268-dim 9-seat ego-centric encoder & dynamic boolean `action_mask` (`envs/encoder.py`).
+- [x] Implement `PokerGuacAECEnv` (`envs/aec_env.py`) and single-agent `PokerGuacGymEnv` (`envs/gym_env.py`).
+- [x] Implement fast `LeducHoldem` sanity environment (`envs/leduc.py`).
+- [x] Add Phase 6 Computer-Use protocol contract (`envs/visual/protocol.py`).
+- [x] Pass PettingZoo `api_test` across 2p, 6p, and 9p + 100k-step mask compliance test; push `origin/phase-2-envs`.
 
 ### Phase 3 (`phase-3-agents`): Bot Ladder, Universal Lightning+Comet PPO & Duplicate-Deal Eval (`pokerguac/agents/`, `pokerguac/eval/`)
-- [ ] Implement unified `AgentPolicy` interface and heuristic baselines (`RandomLegal`, `CallingStation`, `TAG`, `LAG`).
-- [ ] Implement $N$-seat rotational Duplicate-Deal evaluator (`eval/duplicate.py`) reporting `bb/100` $\pm$ 95% CI.
-- [ ] Implement PyTorch Masked Actor-Critic (`agents/network.py`), `PokerPPOLightningModule` (`agents/ppo_lightning.py`) with `CometLogger(project_name="poker")`, balanced `2–9p` workers + `10–250 BB` variable stack training, and Comet-first `CheckpointRegistry` (`agents/registry.py`).
-- [ ] Validate learning on Leduc + train Universal Multi-Table NLHE policy beating heuristic baselines across HU & 6-Max; push `origin/phase-3-agents`.
+- [x] Implement unified `AgentPolicy` interface and heuristic baselines (`RandomLegal`, `CallingStation`, `TAG`, `LAG`).
+- [x] Implement $N$-seat rotational Duplicate-Deal evaluator (`eval/duplicate.py`) reporting `bb/100` $\pm$ 95% CI.
+- [x] Implement PyTorch Masked Actor-Critic (`agents/network.py`), `PokerPPOLightningModule` (`agents/ppo_lightning.py`) with `CometLogger(project_name="poker")`, balanced `2–9p` workers + `10–250 BB` variable stack training, and Comet-first `CheckpointRegistry` (`agents/registry.py`).
+- [x] Validate learning on Leduc + train Universal Multi-Table NLHE policy beating heuristic baselines across HU & 6-Max; push `origin/phase-3-agents`.
 
 ### Phase 4 (`phase-4-app`): Server-Authoritative FastAPI + Browser Poker App (`pokerguac/app/`)
-- [ ] Build FastAPI backend (`app/server.py`, `app/session.py`, `app/telemetry.py`) adhering to all 4 container-ready rules (`seat_token` vs. `admin_token`, POMDP filtering, shot-clock, JSONL telemetry, Comet/local checkpoint loading).
-- [ ] Build offline 2–9 seat oval Poker Table Web UI (`app/static/`) using `assets/poker_deck/*.png` + bundled font, supporting **Play vs. Bot**, **Spectator + Bot HUD**, and **`1280x800` Benchmark Mode** (buttons, presets, draggable slider, numeric bet input, hand history log, modals).
-- [ ] Pass API anti-leak tests and end-to-end Play/Spectator/Benchmark integration tests; update `README.md` and push `origin/phase-4-app`.
+- [x] Build FastAPI backend (`app/server.py`, `app/session.py`, `app/telemetry.py`) adhering to all 4 container-ready rules (`seat_token` vs. `admin_token`, POMDP filtering, shot-clock, JSONL telemetry, Comet/local checkpoint loading).
+- [x] Build offline 2–9 seat oval Poker Table Web UI (`app/static/`) using `assets/poker_deck/*.png` + bundled font, supporting **Play vs. Bot**, **Spectator + Bot HUD**, and **`1280x800` Benchmark Mode** (buttons, presets, draggable slider, numeric bet input, hand history log, modals).
+- [x] Pass API anti-leak tests and end-to-end Play/Spectator/Benchmark integration tests; update `README.md` and push `origin/phase-4-app`.
 
-### Phase 5 (Next Planned Extension): Multi-Table Poker Tournament Manager (`pokerguac/tournament/`)
-- [ ] Implement `TournamentManager` orchestrating $M$ `PokerEngine` tables: shuffled initial seat draw, escalating `BlindSchedule` (`sb, bb, ante`), automatic $\pm 1$ `TableBalancer` & table breaking down to Final Table, elimination standings & `PrizePool`.
-- [ ] Add multi-table Tournament lobby/view in the Web App supporting mixed **Humans + Bots** (with seamless table/seat transfer when a human's table rebalances).
+### Phase 5 (`phase-5-tournament`): Multi-Table Poker Tournament Manager (`pokerguac/tournament/`)
+- [x] Implement `TournamentManager` orchestrating $M$ `PokerEngine` tables: shuffled initial seat draw, escalating `BlindSchedule` (`sb, bb, ante`), automatic $\pm 1$ `TableBalancer` & table breaking down to Final Table, elimination standings & `PrizePool`.
+- [x] Add multi-table Tournament lobby/view in the Web App supporting mixed **Humans + Bots** (with seamless table/seat transfer when a human's table rebalances).
 
 ### Phase 6 (Future Multimodal Extension): OSWorld / Computer-Use Benchmark (`pokerguac/envs/visual/`)
 - [ ] Implement `PokerGuacVisualEnv` driving the Phase 4 Web App via Playwright / Dockerized Xvfb (`1280x800` RGB screenshots $\rightarrow$ Anthropic `computer` / OSWorld mouse & keyboard primitives).
