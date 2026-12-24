@@ -8,7 +8,7 @@ except ImportError:
     comet_ml = None  # type: ignore[assignment]
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path
 import sys
@@ -45,6 +45,7 @@ from pokerguac.agents.registry import (
     upload_checkpoint_to_comet,
 )
 from pokerguac.eval.duplicate import DuplicateEvalResult, evaluate_duplicate_deal
+from pokerguac.tournament import TournamentConfig, TournamentManager
 
 DEFAULT_DEEP_CFR_CHECKPOINT_NAME: str = "deep_cfr.pt"
 
@@ -322,6 +323,48 @@ def _build_eval_parser(prog: str = "pokerguac-eval") -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Compute exact Leduc Hold'em NashConv and Best-Response exploitability.",
+    )
+    parser.add_argument(
+        "--tournament",
+        action="store_true",
+        default=False,
+        help="Run seeded multi-table BBA tournament evaluation.",
+    )
+    parser.add_argument(
+        "--num-tournaments",
+        type=int,
+        default=20,
+        help="Number of seeded multi-table tournaments to run in --tournament mode.",
+    )
+    parser.add_argument(
+        "--tournament-players",
+        type=int,
+        default=18,
+        help="Total entrants per tournament in --tournament mode (2..72).",
+    )
+    parser.add_argument(
+        "--max-seats",
+        type=int,
+        default=9,
+        help="Maximum seats per table in --tournament mode (2..9).",
+    )
+    parser.add_argument(
+        "--hands-per-level",
+        type=int,
+        default=10,
+        help="Rounds per blind level in --tournament mode.",
+    )
+    parser.add_argument(
+        "--max-rebuys",
+        type=int,
+        default=2,
+        help="Maximum re-buys per player during the re-buy window in --tournament mode.",
+    )
+    parser.add_argument(
+        "--no-bot-rebuys",
+        action="store_true",
+        default=False,
+        help="Disable bot re-buys (freezeout bots) in --tournament mode.",
     )
     parser.add_argument(
         "--device",
@@ -617,6 +660,134 @@ def _resolve_eval_agent(kind: str, args: argparse.Namespace) -> AgentPolicy:
     return make_heuristic_agent(key)
 
 
+class _DeterministicPolicyAdapter(AgentPolicy):
+    """Force greedy argmax actions for ``--deterministic`` tournament candidates."""
+
+    def __init__(self, inner: AgentPolicy) -> None:
+        self._inner = inner
+
+    @property
+    def name(self) -> str:
+        return self._inner.name
+
+    def reset(self) -> None:
+        self._inner.reset()
+
+    def action_probs(self, obs_dict: Mapping[str, np.ndarray]) -> np.ndarray:
+        return self._inner.action_probs(obs_dict)
+
+    def value_estimate(self, obs_dict: Mapping[str, np.ndarray]) -> float | None:
+        return self._inner.value_estimate(obs_dict)
+
+    def act(
+        self,
+        obs_dict: Mapping[str, np.ndarray],
+        rng: np.random.Generator | None = None,
+        deterministic: bool = False,
+    ) -> int:
+        return self._inner.act(obs_dict, rng=rng, deterministic=True)
+
+
+def _run_tournament_eval(candidate: AgentPolicy, args: argparse.Namespace) -> int:
+    num_t = int(args.num_tournaments)
+    if num_t < 1:
+        raise ValueError(f"--num-tournaments must be >= 1, got {num_t}")
+
+    opponents_raw = (
+        args.opponents
+        if args.opponents is not None
+        else "random,calling_station,nit,tag,lag"
+    )
+    opp_kinds = [k.strip() for k in opponents_raw.split(",") if k.strip()]
+    if not opp_kinds:
+        raise ValueError("Expected at least one opponent kind in --opponents")
+
+    opp_pool = [_resolve_eval_agent(kind, args) for kind in opp_kinds]
+    for kind, opp in zip(opp_kinds, opp_pool):
+        if isinstance(opp, TabularLeducCFRAgent) or (
+            isinstance(opp, NeuralPolicyAgent) and opp.action_dim == 3
+        ):
+            raise ValueError(
+                f"Opponent {kind!r} is a 3-action Leduc policy and cannot run in NLHE --tournament mode"
+            )
+
+    cfg = TournamentConfig(
+        num_players=int(args.tournament_players),
+        max_seats=int(args.max_seats),
+        hands_per_level=int(args.hands_per_level),
+        max_rebuys_per_player=int(args.max_rebuys),
+        allow_bot_rebuys=not bool(args.no_bot_rebuys),
+    )
+    eval_cand: AgentPolicy = (
+        _DeterministicPolicyAdapter(candidate) if args.deterministic else candidate
+    )
+    policies: dict[str, AgentPolicy] = {"candidate": eval_cand}
+    for idx in range(cfg.num_players - 1):
+        policies[f"opp_{idx}"] = opp_pool[idx % len(opp_pool)]
+
+    rebuys_arr = np.empty(num_t, dtype=np.float64)
+    wins_arr = np.empty(num_t, dtype=np.float64)
+    ft_arr = np.empty(num_t, dtype=np.float64)
+    itm_arr = np.empty(num_t, dtype=np.float64)
+    finish_arr = np.empty(num_t, dtype=np.float64)
+    roi_arr = np.empty(num_t, dtype=np.float64)
+    total_profit = 0
+    total_cost = 0
+
+    t0 = time.perf_counter()
+    base_seed = int(args.seed)
+    for t_idx in range(num_t):
+        mgr = TournamentManager(
+            config=cfg,
+            bot_policies=policies,
+            seed=base_seed + t_idx,
+        )
+        res = mgr.run_to_completion()
+        entry = next(e for e in res.standings if e.player_id == "candidate")
+        cost = entry.buy_ins * cfg.buy_in
+        rebuys_arr[t_idx] = float(entry.buy_ins - 1)
+        wins_arr[t_idx] = 1.0 if entry.place == 1 else 0.0
+        ft_arr[t_idx] = 1.0 if entry.place <= cfg.max_seats else 0.0
+        itm_arr[t_idx] = 1.0 if entry.payout > 0 else 0.0
+        finish_arr[t_idx] = 0.5 * (entry.place + entry.place_end)
+        roi_arr[t_idx] = 100.0 * (entry.net_profit / cost) if cost > 0 else 0.0
+        total_profit += entry.net_profit
+        total_cost += cost
+    elapsed_sec = time.perf_counter() - t0
+
+    avg_rebuys = float(np.mean(rebuys_arr))
+    win_pct = 100.0 * float(np.mean(wins_arr))
+    ft_pct = 100.0 * float(np.mean(ft_arr))
+    itm_pct = 100.0 * float(np.mean(itm_arr))
+    mean_finish = float(np.mean(finish_arr))
+    roi_pct = 100.0 * (total_profit / total_cost) if total_cost > 0 else 0.0
+    ci_95_roi = (
+        float(1.96 * np.std(roi_arr, ddof=1) / np.sqrt(num_t)) if num_t > 1 else 0.0
+    )
+    roi_col = f"{roi_pct:+.2f}% +- {ci_95_roi:.2f}%"
+
+    header = (
+        f"{'Candidate':<16} | {'Tourneys':>8} | {'Entrants':>8} | {'Avg Re-buys':>11} | "
+        f"{'Win% (1st)':>10} | {'Final Table%':>12} | {'ITM%':>7} | "
+        f"{'Mean Finish':>11} | {'Net Profit':>10} | {'ROI% +- 95% CI':>21}"
+    )
+    sep = "-" * len(header)
+    row = (
+        f"{candidate.name:<16} | {num_t:>8d} | {cfg.num_players:>8d} | {avg_rebuys:>11.2f} | "
+        f"{win_pct:>9.1f}% | {ft_pct:>11.1f}% | {itm_pct:>6.1f}% | "
+        f"{mean_finish:>11.2f} | {total_profit:>+10d} | {roi_col:>21}"
+    )
+    opp_summary = ", ".join(opp.name for opp in opp_pool)
+    rebuy_label = "off" if args.no_bot_rebuys else f"max {cfg.max_rebuys_per_player}"
+    footer = (
+        f"Opponents: [{opp_summary}] | Max seats: {cfg.max_seats} | "
+        f"Hands/level: {cfg.hands_per_level} | Bot re-buys: {rebuy_label} | "
+        f"Elapsed: {elapsed_sec:.2f}s"
+    )
+    print("\n".join((sep, header, sep, row, sep, footer)))
+    return 0
+
+
 def eval_main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``pokerguac-eval``."""
     args_list = list(sys.argv[1:] if argv is None else argv)
@@ -643,6 +814,11 @@ def eval_main(argv: Sequence[str] | None = None) -> int:
         isinstance(candidate, NeuralPolicyAgent) and candidate.action_dim == 3
     )
     if is_leduc_candidate:
+        if args.tournament:
+            raise ValueError(
+                f"Agent {candidate.name!r} is a 3-action Leduc Hold'em policy and cannot run "
+                "in NLHE --tournament mode."
+            )
         if args.opponents is not None:
             raise ValueError(
                 f"Agent {candidate.name!r} is a 3-action Leduc Hold'em policy and cannot be "
@@ -669,6 +845,9 @@ def eval_main(argv: Sequence[str] | None = None) -> int:
             f"vs LeducPassive = {vs_pass:+.2f} chips/100"
         )
         return 0
+
+    if args.tournament:
+        return _run_tournament_eval(candidate, args)
 
     player_counts = _parse_int_list(args.num_players)
     opponents_raw = (

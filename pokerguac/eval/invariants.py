@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from numbers import Integral
 from typing import Any
 
@@ -16,7 +15,6 @@ from pokerguac.core import (
     NUM_CARDS,
     NUM_DISCRETE_ACTIONS,
     ActionRecord,
-    Deck,
     LegalActionSpec,
     PokerAction,
     PokerEngine,
@@ -26,44 +24,8 @@ from pokerguac.core import (
 
 
 def _clone_engine(engine: PokerEngine) -> PokerEngine:
-    """Create a fast independent copy of ``PokerEngine`` without deepcopy overhead."""
-    clone = object.__new__(PokerEngine)
-    clone.max_seats = engine.max_seats
-    clone.sb = engine.sb
-    clone.bb = engine.bb
-    clone.ante = engine.ante
-    clone._clockwise_from = engine._clockwise_from
-    clone.seats = [replace(seat) for seat in engine.seats]
-
-    deck = object.__new__(Deck)
-    deck._rng = engine._deck._rng
-    deck._cards = engine._deck._cards.copy()
-    deck._pos = engine._deck._pos
-    clone._deck = deck
-
-    clone.hand_in_progress = engine.hand_in_progress
-    clone.hand_number = engine.hand_number
-    clone.street = engine.street
-    clone.board = engine.board.copy()
-    clone.button_seat = engine.button_seat
-    clone.sb_seat = engine.sb_seat
-    clone.bb_seat = engine.bb_seat
-    clone.actor_seat = engine.actor_seat
-
-    clone.current_street_bet = engine.current_street_bet
-    clone.last_full_raise_increment = engine.last_full_raise_increment
-    clone.full_raise_count = engine.full_raise_count
-    clone.last_acted_full_raise_count = engine.last_acted_full_raise_count.copy()
-    clone.pending_to_act = engine.pending_to_act.copy()
-    clone.action_history = engine.action_history.copy()
-
-    clone._total_pot = engine._total_pot
-    clone.side_pots = engine.side_pots.copy()
-    clone.payouts = engine.payouts.copy()
-    clone.hand_scores = engine.hand_scores.copy()
-    clone.net_chips = engine.net_chips.copy()
-    clone.rewards_bb = engine.rewards_bb.copy()
-    return clone
+    """Delegate engine cloning to ``PokerEngine.clone()`` to preserve all state."""
+    return engine.clone()
 
 
 def verify_hand_conservation(
@@ -77,17 +39,29 @@ def verify_hand_conservation(
             f"Initial stack sum {initial_total} != expected {expected_total_chips}"
         )
 
-    committed_sum = sum(seat.total_committed for seat in engine.seats)
+    committed_sum = sum(
+        seat.total_committed + seat.dead_committed for seat in engine.seats
+    )
     if committed_sum != engine.total_pot:
         raise AssertionError(
             f"Committed sum {committed_sum} != engine.total_pot {engine.total_pot}"
         )
 
     if engine.hand_in_progress:
-        live_total = sum(seat.stack + seat.total_committed for seat in engine.seats)
+        for seat in engine.seats:
+            seat_total = seat.stack + seat.total_committed + seat.dead_committed
+            if seat_total != seat.initial_hand_stack:
+                raise AssertionError(
+                    f"Mid-hand seat {seat.seat_idx} chip drift: "
+                    f"stack+committed+dead={seat_total} != initial={seat.initial_hand_stack}"
+                )
+        live_total = sum(
+            seat.stack + seat.total_committed + seat.dead_committed
+            for seat in engine.seats
+        )
         if live_total != initial_total:
             raise AssertionError(
-                f"Mid-hand chip drift: stack+committed={live_total} != initial={initial_total}"
+                f"Mid-hand chip drift: stack+committed+dead={live_total} != initial={initial_total}"
             )
     else:
         end_total = sum(seat.stack for seat in engine.seats)
