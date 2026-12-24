@@ -243,6 +243,71 @@ def test_zero_pot_and_validation_errors() -> None:
     with pytest.raises(ValueError):
         settle_pots([100, 100, 100], set(), {0: 1, 1: 2, 2: 3}, button_seat=0, max_seats=2)
 
+    for bad_dead in (-1, -100, True, False, 1.5, "50"):
+        with pytest.raises(ValueError):
+            build_side_pots([0, 0], set(), dead_pot=bad_dead)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            settle_pots(
+                [0, 0], set(), {}, button_seat=0, dead_pot=bad_dead  # type: ignore[arg-type]
+            )
+
+
+def test_dead_pot_bba_main_pot_and_short_stack_all_in() -> None:
+    """Dead pot (BBA) goes exclusively into pots[0] so short-stack (< BB) all-in wins full BBA."""
+    # Short-stack seat 0 posts 30 (< BB=100), BB seat 1 posts 100 live + 100 dead_pot.
+    # Seat 0 wins showdown -> gets 30*2 + 100 (full dead_pot) = 160; BB gets 70 uncalled live excess.
+    payouts, pots = settle_pots(
+        total_committed=[30, 100],
+        folded_seats=set(),
+        hand_scores={0: 900, 1: 200},
+        button_seat=0,
+        max_seats=2,
+        dead_pot=100,
+    )
+    assert pots == [
+        SidePot(amount=160, eligible_seats=(0, 1)),
+        SidePot(amount=70, eligible_seats=(1,)),
+    ]
+    assert payouts == [160, 70]
+    assert sum(payouts) == 30 + 100 + 100
+
+    # Multi-way side pots with dead_pot: dead_pot enters pots[0] only, not side pots
+    # Seat 0: 40 (best), Seat 1: 200 (worst), Seat 2: 500 (2nd best), dead_pot=100
+    pots_multi = build_side_pots([40, 200, 500], set(), dead_pot=100)
+    assert pots_multi == [
+        SidePot(amount=220, eligible_seats=(0, 1, 2)),  # 40*3 + 100 dead_pot
+        SidePot(amount=320, eligible_seats=(1, 2)),  # 160*2
+        SidePot(amount=300, eligible_seats=(2,)),  # 300 uncalled
+    ]
+    payouts_multi, _ = settle_pots(
+        total_committed=[40, 200, 500],
+        folded_seats=set(),
+        hand_scores={0: 999, 1: 100, 2: 500},
+        button_seat=0,
+        max_seats=3,
+        dead_pot=100,
+    )
+    assert payouts_multi == [220, 0, 620]
+    assert sum(payouts_multi) == 40 + 200 + 500 + 100
+
+    # Uncontested fold win with dead_pot awards full pot including dead_pot
+    payouts_fold, pots_fold = settle_pots(
+        total_committed=[50, 100],
+        folded_seats={0},
+        hand_scores={},
+        button_seat=0,
+        max_seats=2,
+        dead_pot=100,
+    )
+    assert pots_fold == [SidePot(amount=250, eligible_seats=(1,))]
+    assert payouts_fold == [0, 250]
+
+    # Zero commitments with dead_pot > 0 returns empty pots safely
+    assert build_side_pots([0, 0], set(), dead_pot=100) == []
+    p_zero, pots_zero = settle_pots([0, 0], set(), {}, button_seat=0, dead_pot=100)
+    assert p_zero == [0, 0]
+    assert pots_zero == []
+
 
 def test_fuzz_1000_random_cases_chip_conservation() -> None:
     """1,000 randomized pot configurations conserve exact integer chip totals."""

@@ -329,3 +329,64 @@ def test_visual_protocol_contract() -> None:
     assert isinstance(env, VisualPokerEnvProtocol)
     assert env.viewport == (1280, 800)
     assert env.reset(seed=1).rgb_pixels.shape == (800, 1280, 3)
+
+
+def test_encoder_268_dim_bba_mode_bounds_and_dead_commitment() -> None:
+    """268-dim encoder preserves finite bounds and counts dead_committed in total hand investment under BBA."""
+    obs_space = gym.spaces.Box(low=OBS_LOW, high=OBS_HIGH, dtype=np.float32)
+    ctde_space = gym.spaces.Box(low=CTDE_OBS_LOW, high=CTDE_OBS_HIGH, dtype=np.float32)
+
+    engine = PokerEngine(max_seats=6, sb=50, bb=100, ante=100, ante_mode="bba")
+    stacks = {0: 10_000, 1: 10_000, 2: 140, 3: 10_000, 4: 10_000, 5: 10_000}
+    for idx, st in stacks.items():
+        engine.seat_player(idx, f"p{idx}", st)
+    engine.start_hand(seed=77)
+    # BTN=0, SB=1, BB=2 (140 -> 100 live BB + 40 dead BBA, stack=0, all_in=True)
+    assert engine.bb_seat == 2
+    assert engine.dead_pot == 40
+    assert engine.total_pot == 190
+
+    norm = 100.0 * engine.bb
+    for observer in range(6):
+        d = encode_obs_dict(engine, observer)
+        obs = d["observation"]
+        ctde = encode_ctde_critic_obs(engine, observer)
+        assert obs.shape == (268,)
+        assert obs.dtype == np.float32
+        assert np.all(np.isfinite(obs))
+        assert obs_space.contains(obs)
+        assert ctde_space.contains(ctde)
+
+        # Table context: total_pot == 190, main_pot == 140 (50*2 + 40 dead_pot), side_pot == 50 (uncalled BB)
+        assert obs[109] == pytest.approx(190.0 / norm)
+        assert obs[110] == pytest.approx(140.0 / norm)
+        assert obs[111] == pytest.approx(50.0 / norm)
+
+        # Check BB seat features from observer's ego-centric perspective
+        rel_bb = (2 - observer) % 6
+        base_bb = 115 + rel_bb * 9
+        bb_seat = engine.seats[2]
+        assert obs[base_bb + 2] == 1.0  # all_in
+        assert obs[base_bb + 5] == 1.0  # is_bb
+        assert obs[base_bb + 6] == pytest.approx(0.0)  # stack == 0
+        assert obs[base_bb + 7] == pytest.approx(100.0 / norm)  # live street_bet == 100
+        # Total hand investment includes dead_committed == initial_hand_stack - stack == 140
+        assert obs[base_bb + 8] == pytest.approx(
+            (bb_seat.initial_hand_stack - bb_seat.stack) / norm
+        )
+        assert obs[base_bb + 8] == pytest.approx(140.0 / norm)
+
+    # Play out hand to showdown and verify encoder remains finite and within bounds at every step
+    while engine.hand_in_progress:
+        actor = engine.actor_seat
+        assert actor is not None
+        obs = encode_observation(engine, actor)
+        assert obs.shape == (268,)
+        assert np.all(np.isfinite(obs))
+        assert obs_space.contains(obs)
+        engine.step(PokerAction.CHECK_CALL)
+
+    end_obs = encode_observation(engine, 0)
+    assert end_obs.shape == (268,)
+    assert np.all(np.isfinite(end_obs))
+    assert obs_space.contains(end_obs)

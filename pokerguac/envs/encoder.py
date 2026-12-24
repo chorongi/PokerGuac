@@ -152,7 +152,7 @@ def encode_observation(engine: PokerEngine, observer_seat: int) -> np.ndarray:
         obs[base + 5] = 1.0 if s.seat_idx == engine.bb_seat else 0.0
         obs[base + 6] = s.stack / norm
         obs[base + 7] = s.street_bet / norm
-        obs[base + 8] = s.total_committed / norm
+        obs[base + 8] = (s.total_committed + s.dead_committed) / norm
 
     # [196:268] Sliding action history (12 x 6 = 72 floats), left-padded with zeros.
     recent = engine.action_history[-HISTORY_LEN:]

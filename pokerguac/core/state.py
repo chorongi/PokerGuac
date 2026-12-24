@@ -33,6 +33,7 @@ class PokerAction(IntEnum):
 
 
 RawActionKind = Literal["fold", "check_call", "raise_to"]
+AnteMode = Literal["individual", "bba"]
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ class SeatState:
     street_bet: int = 0
     total_committed: int = 0
     hole_cards: tuple[int, int] | None = None
+    dead_committed: int = 0
 
 
 @dataclass(frozen=True)
@@ -95,6 +97,7 @@ __all__ = [
     "Street",
     "PokerAction",
     "RawActionKind",
+    "AnteMode",
     "RawAction",
     "ActionRecord",
     "SeatState",

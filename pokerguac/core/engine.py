@@ -18,6 +18,7 @@ from pokerguac.core.state import (
     MAX_SEATS,
     MIN_SEATS,
     ActionRecord,
+    AnteMode,
     LegalActionSpec,
     PokerAction,
     RawAction,
@@ -45,6 +46,14 @@ def _validate_non_negative_int(value: object, name: str) -> int:
     return iv
 
 
+def _validate_ante_mode(ante_mode: object) -> AnteMode:
+    if not isinstance(ante_mode, str) or ante_mode not in ("individual", "bba"):
+        raise ValueError(
+            f"ante_mode must be 'individual' or 'bba', got {ante_mode!r}"
+        )
+    return ante_mode  # type: ignore[return-value]
+
+
 def _half_up_pot_fraction(pot_after_call: int, num: int, den: int) -> int:
     """Compute round-half-up of ``(pot_after_call * num) / den`` using exact integer math."""
     return (2 * pot_after_call * num + den) // (2 * den)
@@ -53,12 +62,16 @@ def _half_up_pot_fraction(pot_after_call: int, num: int, den: int) -> int:
 class PokerEngine:
     """Authoritative 2-9 player No-Limit Texas Hold'em engine with exact integer chip accounting."""
 
+    ante_mode: AnteMode = "individual"
+    _dead_pot: int = 0
+
     def __init__(
         self,
         max_seats: int = MAX_SEATS,
         sb: int = DEFAULT_SB,
         bb: int = DEFAULT_BB,
         ante: int = DEFAULT_ANTE,
+        ante_mode: str = "individual",
     ) -> None:
         max_seats_int = _validate_int(max_seats, "max_seats")
         if not (MIN_SEATS <= max_seats_int <= MAX_SEATS):
@@ -69,7 +82,8 @@ class PokerEngine:
         self.sb: int = 0
         self.bb: int = 0
         self.ante: int = 0
-        self._apply_blinds(sb, bb, ante)
+        self.ante_mode = _validate_ante_mode(ante_mode)
+        self._apply_blinds(sb, bb, ante, ante_mode)
 
         self._clockwise_from: tuple[tuple[int, ...], ...] = tuple(
             tuple((seat + offset) % max_seats_int for offset in range(1, max_seats_int + 1))
@@ -95,6 +109,7 @@ class PokerEngine:
         self.action_history: list[ActionRecord] = []
 
         self._total_pot: int = 0
+        self._dead_pot = 0
         self.side_pots: list[SidePot] = []
         self.payouts: dict[int, int] = {}
         self.hand_scores: dict[int, int] = {}
@@ -105,6 +120,11 @@ class PokerEngine:
     def total_pot(self) -> int:
         """Total chips committed across all seats in the current/most recent hand."""
         return self._total_pot
+
+    @property
+    def dead_pot(self) -> int:
+        """Dead chips posted to the main pot (e.g. BBA) in the current/most recent hand."""
+        return self._dead_pot
 
     @property
     def hand_over(self) -> bool:
@@ -118,6 +138,7 @@ class PokerEngine:
         cloned.sb = int(self.sb)
         cloned.bb = int(self.bb)
         cloned.ante = int(self.ante)
+        cloned.ante_mode = _validate_ante_mode(self.ante_mode)
         cloned._clockwise_from = tuple(tuple(row) for row in self._clockwise_from)
         cloned.seats = [
             SeatState(
@@ -131,6 +152,7 @@ class PokerEngine:
                 all_in=bool(s.all_in),
                 street_bet=int(s.street_bet),
                 total_committed=int(s.total_committed),
+                dead_committed=int(s.dead_committed),
                 hole_cards=(int(s.hole_cards[0]), int(s.hole_cards[1]))
                 if s.hole_cards is not None
                 else None,
@@ -169,6 +191,7 @@ class PokerEngine:
         ]
 
         cloned._total_pot = int(self._total_pot)
+        cloned._dead_pot = int(self._dead_pot)
         cloned.side_pots = [
             SidePot(
                 amount=int(p.amount),
@@ -192,7 +215,13 @@ class PokerEngine:
         if self.hand_in_progress:
             raise RuntimeError(f"Cannot call {operation} while a hand is in progress")
 
-    def _apply_blinds(self, sb: int, bb: int, ante: int) -> None:
+    def _apply_blinds(
+        self,
+        sb: int,
+        bb: int,
+        ante: int,
+        ante_mode: str | None = None,
+    ) -> None:
         sb_int = _validate_int(sb, "sb")
         bb_int = _validate_int(bb, "bb")
         ante_int = _validate_non_negative_int(ante, "ante")
@@ -200,9 +229,15 @@ class PokerEngine:
             raise ValueError(f"sb must be > 0, got {sb_int}")
         if bb_int < sb_int:
             raise ValueError(f"bb ({bb_int}) must be >= sb ({sb_int})")
+        new_ante_mode = (
+            _validate_ante_mode(ante_mode)
+            if ante_mode is not None
+            else self.ante_mode
+        )
         self.sb = sb_int
         self.bb = bb_int
         self.ante = ante_int
+        self.ante_mode = new_ante_mode
 
     def seat_player(self, seat_idx: int, player_id: str, stack: int) -> None:
         """Seat a player at ``seat_idx`` between hands."""
@@ -232,6 +267,7 @@ class PokerEngine:
         seat.all_in = False
         seat.street_bet = 0
         seat.total_committed = 0
+        seat.dead_committed = 0
         seat.hole_cards = None
 
     def unseat_player(self, seat_idx: int) -> int:
@@ -252,21 +288,28 @@ class PokerEngine:
         seat.all_in = False
         seat.street_bet = 0
         seat.total_committed = 0
+        seat.dead_committed = 0
         seat.hole_cards = None
         if not any(s.occupied for s in self.seats):
             self.button_seat = None
         return remaining_stack
 
-    def set_blinds(self, sb: int, bb: int, ante: int = 0) -> None:
-        """Update small blind, big blind, and ante between hands."""
+    def set_blinds(
+        self,
+        sb: int,
+        bb: int,
+        ante: int = 0,
+        ante_mode: str | None = None,
+    ) -> None:
+        """Update small blind, big blind, ante, and optional ante_mode between hands."""
         self._ensure_hand_boundary("set_blinds")
-        self._apply_blinds(sb, bb, ante)
+        self._apply_blinds(sb, bb, ante, ante_mode)
 
     def live_pots(self) -> list[SidePot]:
         """Build main and side pot slices from current commitments and folded seats."""
         committed = [s.total_committed for s in self.seats]
         folded = {s.seat_idx for s in self.seats if s.folded or not s.in_hand}
-        return build_side_pots(committed, folded)
+        return build_side_pots(committed, folded, dead_pot=self._dead_pot)
 
     def _next_in_hand(self, from_seat: int) -> int:
         for candidate in self._clockwise_from[from_seat]:
@@ -383,6 +426,7 @@ class PokerEngine:
             s.all_in = False
             s.street_bet = 0
             s.total_committed = 0
+            s.dead_committed = 0
             s.hole_cards = None
 
         if self.button_seat is None:
@@ -403,18 +447,31 @@ class PokerEngine:
         self.board = []
         self.action_history = []
         self._total_pot = 0
+        self._dead_pot = 0
         self.side_pots = []
         self.payouts = {}
         self.hand_scores = {}
         self.net_chips = {}
         self.rewards_bb = {}
 
-        if self.ante > 0:
-            for s_idx in active_seats:
-                self._commit_chips(s_idx, self.ante, add_to_street_bet=False)
-
-        sb_posted = self._commit_chips(self.sb_seat, self.sb, add_to_street_bet=True)
-        bb_posted = self._commit_chips(self.bb_seat, self.bb, add_to_street_bet=True)
+        if self.ante_mode == "individual":
+            if self.ante > 0:
+                for s_idx in active_seats:
+                    self._commit_chips(s_idx, self.ante, add_to_street_bet=False)
+            sb_posted = self._commit_chips(self.sb_seat, self.sb, add_to_street_bet=True)
+            bb_posted = self._commit_chips(self.bb_seat, self.bb, add_to_street_bet=True)
+        else:
+            sb_posted = self._commit_chips(self.sb_seat, self.sb, add_to_street_bet=True)
+            bb_posted = self._commit_chips(self.bb_seat, self.bb, add_to_street_bet=True)
+            if self.ante > 0 and self.seats[self.bb_seat].stack > 0:
+                bb_state = self.seats[self.bb_seat]
+                actual_bba = min(self.ante, bb_state.stack)
+                bb_state.stack -= actual_bba
+                bb_state.dead_committed += actual_bba
+                self._dead_pot += actual_bba
+                self._total_pot += actual_bba
+                if bb_state.stack == 0 and bb_state.in_hand:
+                    bb_state.all_in = True
 
         non_allin_live = sum(
             1 for s in self.seats if s.in_hand and not s.folded and not s.all_in
@@ -752,6 +809,7 @@ class PokerEngine:
             hand_scores=hand_scores,
             button_seat=self.button_seat,
             max_seats=self.max_seats,
+            dead_pot=self._dead_pot,
         )
 
         for idx, amount in enumerate(payout_list):

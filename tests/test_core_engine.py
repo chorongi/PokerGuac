@@ -17,6 +17,7 @@ from pokerguac.core import (
     PokerEngine,
     RawAction,
     SeatState,
+    SidePot,
     Street,
 )
 from pokerguac.eval.invariants import (
@@ -775,3 +776,310 @@ def test_unseat_all_players_resets_button_seat() -> None:
     eng.seat_player(3, "p3", 1_000)
     eng.start_hand(seed=305)
     assert eng.button_seat == 1
+
+
+def test_bba_ante_mode_validation_and_set_blinds() -> None:
+    """ante_mode defaults to 'individual', validates strictly, and toggles/preserves via set_blinds."""
+    default_eng = PokerEngine(max_seats=4, sb=50, bb=100, ante=10)
+    assert default_eng.ante_mode == "individual"
+    assert default_eng.dead_pot == 0
+
+    for bad_mode in ("", "BBA", "big_blind", "none", None, 123, True):
+        with pytest.raises(ValueError):
+            PokerEngine(sb=50, bb=100, ante=100, ante_mode=bad_mode)  # type: ignore[arg-type]
+
+    eng = PokerEngine(max_seats=4, sb=50, bb=100, ante=100, ante_mode="bba")
+    assert eng.ante_mode == "bba"
+    assert eng.dead_pot == 0
+
+    # Invalid ante_mode in set_blinds raises ValueError without mutating existing config
+    with pytest.raises(ValueError):
+        eng.set_blinds(sb=100, bb=200, ante=200, ante_mode="invalid")
+    assert (eng.sb, eng.bb, eng.ante, eng.ante_mode) == (50, 100, 100, "bba")
+
+    # ante_mode=None preserves current ante_mode
+    eng.set_blinds(sb=100, bb=200, ante=200)
+    assert (eng.sb, eng.bb, eng.ante, eng.ante_mode) == (100, 200, 200, "bba")
+
+    # Explicit ante_mode toggles between 'individual' and 'bba'
+    eng.set_blinds(sb=100, bb=200, ante=25, ante_mode="individual")
+    assert (eng.sb, eng.bb, eng.ante, eng.ante_mode) == (100, 200, 25, "individual")
+    eng.set_blinds(sb=150, bb=300, ante=300, ante_mode="bba")
+    assert (eng.sb, eng.bb, eng.ante, eng.ante_mode) == (150, 300, 300, "bba")
+
+
+def test_bba_tda_rule_17_big_blind_first_short_and_exact_stacks() -> None:
+    """TDA Rule 17 Big-Blind-First handles BB < bb, bb < BB < bb+ante, and BB == bb+ante."""
+    # (a) BB stack < bb (60 < 100): live BB takes all 60, 0 BBA posted
+    eng_a = PokerEngine(max_seats=3, sb=50, bb=100, ante=100, ante_mode="bba")
+    eng_a.seat_player(0, "btn", 5_000)
+    eng_a.seat_player(1, "sb", 5_000)
+    eng_a.seat_player(2, "bb_short", 60)
+    eng_a.start_hand(seed=10)
+    assert (eng_a.button_seat, eng_a.sb_seat, eng_a.bb_seat) == (0, 1, 2)
+    bb_a = eng_a.seats[2]
+    assert bb_a.street_bet == 60
+    assert bb_a.total_committed == 60
+    assert bb_a.dead_committed == 0
+    assert bb_a.stack == 0
+    assert bb_a.all_in is True
+    assert eng_a.dead_pot == 0
+    assert eng_a.total_pot == 110
+    assert eng_a.actor_seat == 0
+    assert 2 not in eng_a.pending_to_act
+
+    # (b) bb < BB stack < bb + ante (140): live BB gets priority (100), partial BBA (40)
+    eng_b = PokerEngine(max_seats=3, sb=50, bb=100, ante=100, ante_mode="bba")
+    eng_b.seat_player(0, "btn", 5_000)
+    eng_b.seat_player(1, "sb", 5_000)
+    eng_b.seat_player(2, "bb_partial", 140)
+    eng_b.start_hand(seed=11)
+    bb_b = eng_b.seats[2]
+    assert bb_b.street_bet == 100
+    assert bb_b.total_committed == 100
+    assert bb_b.dead_committed == 40
+    assert bb_b.stack == 0
+    assert bb_b.all_in is True
+    assert eng_b.dead_pot == 40
+    assert eng_b.total_pot == 190
+    assert eng_b.current_street_bet == 100
+    assert eng_b.actor_seat == 0
+    assert 2 not in eng_b.pending_to_act
+    # BTN faces cost_to_call == 100 (live BB only, NOT 140)
+    assert eng_b.legal_actions().cost_to_call == 100
+    # If BTN and SB both fold, BB wins full total_pot (50 + 100 + 40 = 190)
+    eng_b.step(PokerAction.FOLD)
+    eng_b.step(PokerAction.FOLD)
+    assert not eng_b.hand_in_progress
+    assert eng_b.seats[2].stack == 190
+    assert eng_b.net_chips == {0: 0, 1: -50, 2: 50}
+    assert sum(s.stack for s in eng_b.seats) == 10_140
+
+    # (c) BB stack == bb + ante (200): full BB (100) + full BBA (100) -> BB all-in, pending_to_act skips BB
+    eng_c = PokerEngine(max_seats=3, sb=50, bb=100, ante=100, ante_mode="bba")
+    eng_c.seat_player(0, "btn", 5_000)
+    eng_c.seat_player(1, "sb", 5_000)
+    eng_c.seat_player(2, "bb_exact", 200)
+    eng_c.start_hand(seed=12)
+    bb_c = eng_c.seats[2]
+    assert bb_c.street_bet == 100
+    assert bb_c.total_committed == 100
+    assert bb_c.dead_committed == 100
+    assert bb_c.stack == 0
+    assert bb_c.all_in is True
+    assert eng_c.dead_pot == 100
+    assert eng_c.total_pot == 250
+    assert eng_c.pending_to_act == {0, 1}
+    assert eng_c.actor_seat == 0
+
+    # BTN calls 100, SB calls 50 -> BB is all-in so street closes cleanly to FLOP between BTN & SB
+    eng_c.step(PokerAction.CHECK_CALL)
+    assert eng_c.actor_seat == 1
+    eng_c.step(PokerAction.CHECK_CALL)
+    assert eng_c.hand_in_progress
+    assert eng_c.street == Street.FLOP
+    assert eng_c.actor_seat == 1  # SB acts first postflop
+    while eng_c.hand_in_progress:
+        eng_c.step(PokerAction.CHECK_CALL)
+    assert sum(s.stack for s in eng_c.seats) == 10_200
+    assert sum(eng_c.net_chips.values()) == 0
+
+    # (c2) HU with BB stack == bb + ante (200): BTN/SB calls -> immediate showdown
+    hu_exact = PokerEngine(max_seats=2, sb=50, bb=100, ante=100, ante_mode="bba")
+    hu_exact.seat_player(0, "btn_sb", 5_000)
+    hu_exact.seat_player(1, "bb_exact", 200)
+    hu_exact.start_hand(seed=13)
+    assert hu_exact.pending_to_act == {0}
+    assert hu_exact.actor_seat == 0
+    hu_exact.step(PokerAction.CHECK_CALL)
+    assert not hu_exact.hand_in_progress
+    assert hu_exact.street == Street.SHOWDOWN
+    assert len(hu_exact.board) == 5
+    assert sum(s.stack for s in hu_exact.seats) == 5_200
+    assert sum(hu_exact.net_chips.values()) == 0
+
+
+@pytest.mark.parametrize("table_size", [2, 3, 6, 9])
+def test_bba_deep_stack_across_table_sizes_and_fold_win(table_size: int) -> None:
+    """Deep-stack BBA across 2p/3p/6p/9p charges only BB, preserves live_pots, and settles fold wins."""
+    eng = PokerEngine(max_seats=table_size, sb=50, bb=100, ante=100, ante_mode="bba")
+    for s_idx in range(table_size):
+        eng.seat_player(s_idx, f"p{s_idx}", 10_000)
+
+    eng.start_hand(seed=200 + table_size)
+    assert eng.dead_pot == 100
+    assert eng.total_pot == 250  # SB 50 + BB 100 + BBA 100
+
+    for s in eng.seats:
+        if s.seat_idx == eng.bb_seat:
+            assert s.street_bet == 100
+            assert s.total_committed == 100
+            assert s.dead_committed == 100
+            assert s.stack == 9_800
+        elif s.seat_idx == eng.sb_seat:
+            assert s.street_bet == 50
+            assert s.total_committed == 50
+            assert s.dead_committed == 0
+            assert s.stack == 9_950
+        else:
+            assert s.street_bet == 0
+            assert s.total_committed == 0
+            assert s.dead_committed == 0
+            assert s.stack == 10_000
+
+    live = eng.live_pots()
+    assert sum(p.amount for p in live) == 250
+
+    # Fold everyone except the first actor to verify uncontested fold win includes dead_pot
+    first_actor = eng.actor_seat
+    assert first_actor is not None
+    eng.step_raw(RawAction("raise_to", 300))
+    while eng.hand_in_progress:
+        eng.step(PokerAction.FOLD)
+
+    assert not eng.hand_in_progress
+    expected_profit = 200 if table_size == 2 else 250
+    assert eng.seats[first_actor].stack == 10_000 + expected_profit
+    assert eng.net_chips[first_actor] == expected_profit
+    assert sum(s.stack for s in eng.seats) == table_size * 10_000
+    assert sum(eng.net_chips.values()) == 0
+
+
+def test_bba_short_stack_all_in_wins_full_dead_pot_bb_gets_uncalled_excess() -> None:
+    """Short-stack (< BB) winning showdown under BBA wins full main pot + full BBA; BB gets uncalled live excess."""
+    saw_short_win = False
+    saw_bb_win = False
+    for seed in range(20):
+        eng = PokerEngine(max_seats=2, sb=50, bb=100, ante=100, ante_mode="bba")
+        eng.seat_player(0, "short_sb", 40)
+        eng.seat_player(1, "deep_bb", 5_000)
+        eng.start_hand(seed=seed)
+
+        # Immediate runout because short_sb is all-in for 40 < BB=100
+        assert not eng.hand_in_progress
+        assert eng.street == Street.SHOWDOWN
+        assert eng.dead_pot == 100
+        assert eng.total_pot == 240  # 40 (SB) + 100 (BB) + 100 (BBA)
+        assert eng.side_pots == [
+            SidePot(amount=180, eligible_seats=(0, 1)),  # 40*2 + 100 dead_pot
+            SidePot(amount=60, eligible_seats=(1,)),  # 60 uncalled live BB excess
+        ]
+        assert sum(s.stack for s in eng.seats) == 5_040
+        assert sum(eng.net_chips.values()) == 0
+
+        s0_score = eng.hand_scores[0]
+        s1_score = eng.hand_scores[1]
+        if s0_score > s1_score:
+            assert eng.payouts == {0: 180, 1: 60}
+            assert eng.net_chips == {0: 140, 1: -140}
+            saw_short_win = True
+        elif s1_score > s0_score:
+            assert eng.payouts == {0: 0, 1: 240}
+            assert eng.net_chips == {0: -40, 1: 40}
+            saw_bb_win = True
+        else:
+            assert eng.payouts == {0: 90, 1: 150}
+            assert eng.net_chips == {0: 50, 1: -50}
+
+        if saw_short_win and saw_bb_win:
+            break
+
+    assert saw_short_win and saw_bb_win
+
+
+def test_bba_clone_mid_hand_preserves_state_independently() -> None:
+    """PokerEngine.clone() preserves ante_mode, dead_pot, and SeatState.dead_committed."""
+    eng = PokerEngine(max_seats=4, sb=50, bb=100, ante=100, ante_mode="bba")
+    for i in range(4):
+        eng.seat_player(i, f"p{i}", 5_000)
+    eng.start_hand(seed=404)
+    eng.step_raw(RawAction("raise_to", 250))  # UTG raises
+
+    cloned = eng.clone()
+    assert cloned.ante_mode == "bba"
+    assert cloned.dead_pot == 100
+    assert cloned.total_pot == eng.total_pot
+    assert cloned.bb_seat == eng.bb_seat
+    assert cloned.bb_seat is not None
+    assert cloned.seats[cloned.bb_seat].dead_committed == 100
+    assert cloned.live_pots() == eng.live_pots()
+
+    # Finish cloned hand independently without mutating original engine
+    while cloned.hand_in_progress:
+        cloned.step(PokerAction.CHECK_CALL)
+    assert not cloned.hand_in_progress
+    assert eng.hand_in_progress
+    assert eng.dead_pot == 100
+    assert eng.seats[eng.bb_seat].dead_committed == 100
+    assert sum(s.stack for s in cloned.seats) == 20_000
+    assert sum(cloned.net_chips.values()) == 0
+
+
+def test_bba_4000_random_hands_zero_sum_fuzz() -> None:
+    """4,000 randomized BBA hands across 2..9 players with asymmetric short stacks conserve exact chips."""
+    rng = np.random.default_rng(20260501)
+    seat_counts = (2, 3, 4, 5, 6, 7, 8, 9)
+    hands_per_count = 500  # 8 * 500 = 4,000 hands
+
+    for n_players in seat_counts:
+        eng = PokerEngine(max_seats=n_players, sb=50, bb=100, ante=100, ante_mode="bba")
+        for i in range(n_players):
+            eng.seat_player(i, f"p{i}", 1_000)
+
+        for h in range(hands_per_count):
+            # Vary ante (including BB-sized 100 and 2xBB 200) and mix asymmetric short stacks
+            ante = int(rng.choice((50, 100, 200)))
+            eng.set_blinds(sb=50, bb=100, ante=ante)
+
+            mode = h % 3
+            if mode == 0:
+                # Target TDA Rule 17 edge regimes: <sb, sb..bb, bb..bb+ante, ==bb+ante, deep
+                choices = (25, 50, 75, 100, 140, 100 + ante, 500, 5_000)
+                stack_map = {i: int(rng.choice(choices)) for i in range(n_players)}
+                eng.start_hand(reset_stacks=stack_map)
+            elif mode == 1:
+                stack_map = {
+                    i: int(rng.integers(10, 2_500)) for i in range(n_players)
+                }
+                eng.start_hand(reset_stacks=stack_map)
+            else:
+                if sum(1 for s in eng.seats if s.stack > 0) >= 2:
+                    eng.start_hand()
+                else:
+                    eng.start_hand(reset_stacks=1_000)
+
+            initial_total = sum(s.initial_hand_stack for s in eng.seats)
+            steps = 0
+            while eng.hand_in_progress:
+                steps += 1
+                assert steps <= 200, "Infinite betting loop detected in BBA fuzz"
+
+                # Mid-hand chip conservation & dead_pot accounting
+                assert eng.dead_pot == sum(s.dead_committed for s in eng.seats)
+                assert (
+                    sum(s.total_committed + s.dead_committed for s in eng.seats)
+                    == eng.total_pot
+                )
+                assert (
+                    sum(
+                        s.stack + s.total_committed + s.dead_committed
+                        for s in eng.seats
+                    )
+                    == initial_total
+                )
+                assert sum(p.amount for p in eng.live_pots()) == eng.total_pot
+
+                spec = eng.legal_actions()
+                if spec.can_raise_open and rng.random() < 0.15:
+                    target = int(rng.integers(spec.min_raise_to, spec.max_raise_to + 1))
+                    eng.step_raw(RawAction(kind="raise_to", raise_to=target))
+                else:
+                    legal_idxs = [idx for idx, ok in enumerate(spec.action_mask) if ok]
+                    eng.step(legal_idxs[int(rng.integers(0, len(legal_idxs)))])
+
+            # Terminal exact integer chip conservation
+            assert eng.dead_pot == sum(s.dead_committed for s in eng.seats)
+            assert sum(s.stack for s in eng.seats) == initial_total
+            assert sum(eng.net_chips.values()) == 0
+            assert sum(eng.payouts.values()) == eng.total_pot
+            assert sum(p.amount for p in eng.side_pots) == eng.total_pot

@@ -37,13 +37,18 @@ def _validate_non_negative_int(value: int, name: str) -> int:
 def build_side_pots(
     total_committed: Sequence[int],
     folded_seats: AbstractSet[int],
+    *,
+    dead_pot: int = 0,
 ) -> list[SidePot]:
     """Slice total commitments into main and side pots across active contributors.
 
     Dead money from folded seats is folded into the slices up to each folded
     player's commitment level; any dead money above the highest active
-    commitment is added to the top pot so no chip is ever dropped.
+    commitment is added to the top pot so no chip is ever dropped. Any
+    ``dead_pot`` (such as Big Blind Ante) is added to ``pots[0].amount``
+    whenever ``pots`` is non-empty.
     """
+    dead_pot_int = _validate_non_negative_int(dead_pot, "dead_pot")
     committed = [
         _validate_non_negative_int(amt, f"total_committed[{seat}]")
         for seat, amt in enumerate(total_committed)
@@ -84,6 +89,13 @@ def build_side_pots(
             eligible_seats=top_pot.eligible_seats,
         )
 
+    if dead_pot_int > 0 and pots:
+        main_pot = pots[0]
+        pots[0] = SidePot(
+            amount=main_pot.amount + dead_pot_int,
+            eligible_seats=main_pot.eligible_seats,
+        )
+
     return pots
 
 
@@ -93,6 +105,7 @@ def settle_pots(
     hand_scores: Mapping[int, int],
     button_seat: int,
     max_seats: int = 9,
+    dead_pot: int = 0,
 ) -> tuple[list[int], list[SidePot]]:
     """Distribute each pot slice to its highest-scoring eligible seat(s).
 
@@ -113,7 +126,7 @@ def settle_pots(
             f"button_seat must be in 0..{max_seats_int - 1}, got {button_int}"
         )
 
-    pots = build_side_pots(total_committed, folded_seats)
+    pots = build_side_pots(total_committed, folded_seats, dead_pot=dead_pot)
     payouts = [0] * num_seats
     clockwise_order = [
         (button_int + offset) % max_seats_int for offset in range(1, max_seats_int + 1)
