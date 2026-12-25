@@ -70,6 +70,24 @@ def _move_dict(mv: TableMove) -> dict[str, Any]:
     return {"round_number": mv.round_number, "from_table_id": mv.from_table_id, "from_seat": mv.from_seat, "to_table_id": mv.to_table_id, "to_seat": mv.to_seat, "stack": mv.stack, "reason": mv.reason}
 
 
+def _normalize_benchmark_settings(benchmark_settings: Mapping[str, Any] | None, resolved_clock: float | None) -> dict[str, Any]:
+    if benchmark_settings is not None and not isinstance(benchmark_settings, Mapping):
+        raise ValueError("benchmark_settings must be a Mapping or None")
+    raw = dict(benchmark_settings) if benchmark_settings is not None else {}
+    unknown = set(raw.keys()) - {"card_style", "hotkeys_enabled", "confirm_allin_modal", "shot_clock_sec"}
+    if unknown:
+        raise ValueError(f"Unsupported benchmark_settings keys: {sorted(unknown)}")
+    card_style = raw.get("card_style", "two_color")
+    if card_style not in ("two_color", "four_color"):
+        raise ValueError(f"card_style must be 'two_color' or 'four_color', got {card_style!r}")
+    return {
+        "card_style": card_style,
+        "hotkeys_enabled": _val_bool(raw.get("hotkeys_enabled", True), "hotkeys_enabled"),
+        "confirm_allin_modal": _val_bool(raw.get("confirm_allin_modal", False), "confirm_allin_modal"),
+        "shot_clock_sec": resolved_clock,
+    }
+
+
 class TournamentSession:
     """Server-authoritative multi-table tournament wrapper with strict POMDP & zero-seed isolation."""
 
@@ -83,6 +101,8 @@ class TournamentSession:
         bot_lineup: Sequence[str] | str | None = None, shot_clock_sec: float | None = None,
         reveal_all_cards: bool = False, allow_remote_checkpoints: bool = False,
         policy_cache: dict[str, AgentPolicy] | None = None,
+        benchmark_settings: Mapping[str, Any] | None = None,
+        _admin_seed: int | None = None,
     ) -> None:
         if mode not in ("tournament", "tournament_spectator"):
             raise ValueError(f"mode must be 'tournament' or 'tournament_spectator', got {mode!r}")
@@ -94,13 +114,19 @@ class TournamentSession:
         if _val_bool(reveal_all_cards, "reveal_all_cards") and mode != "tournament_spectator":
             raise ValueError("reveal_all_cards is strictly prohibited outside 'tournament_spectator' mode")
 
-        resolved_clock: float | None = None
-        if shot_clock_sec is not None:
-            if isinstance(shot_clock_sec, bool) or not isinstance(shot_clock_sec, Real) or not math.isfinite(float(shot_clock_sec)) or float(shot_clock_sec) < 0.0:
-                raise ValueError(f"shot_clock_sec must be finite and >= 0, got {shot_clock_sec!r}")
-            if mode == "tournament" and float(shot_clock_sec) > 0.0:
-                resolved_clock = float(shot_clock_sec)
+        eff_clock = shot_clock_sec
+        if eff_clock is None and isinstance(benchmark_settings, Mapping) and "shot_clock_sec" in benchmark_settings:
+            eff_clock = benchmark_settings["shot_clock_sec"]
 
+        resolved_clock: float | None = None
+        if eff_clock is not None:
+            if isinstance(eff_clock, bool) or not isinstance(eff_clock, Real) or not math.isfinite(float(eff_clock)) or float(eff_clock) < 0.0:
+                raise ValueError(f"shot_clock_sec must be finite and >= 0, got {eff_clock!r}")
+            if mode == "tournament" and float(eff_clock) > 0.0:
+                resolved_clock = float(eff_clock)
+
+        norm_bench = _normalize_benchmark_settings(benchmark_settings, resolved_clock)
+        eff_seed = None if _admin_seed is None else _val_int(_admin_seed, "seed")
         eff_unlim = _val_bool(human_unlimited_rebuys, "human_unlimited_rebuys") and (mode == "tournament")
         t_cfg = TournamentConfig(num_players=np_i, max_seats=ms_i, starting_stack=starting_stack, buy_in=buy_in, hands_per_level=hpl_i, rebuy_max_level=rebuy_max_level, max_rebuys_per_player=mr_i, allow_bot_rebuys=allow_bot_rebuys, bot_rebuy_prob=bot_rebuy_prob, human_unlimited_rebuys=eff_unlim)
         tid_str = tournament_id if tournament_id is not None else uuid.uuid4().hex
@@ -119,11 +145,20 @@ class TournamentSession:
 
         self.config, self.telemetry, self.tournament_id = config, telemetry, tid_str
         self.mode, self.human_player_id, self.shot_clock_sec = mode, human_id, resolved_clock
+        self.benchmark_settings: dict[str, Any] = norm_bench
+        self.telemetry_counters: dict[str, int] = {
+            "actions_submitted": 0,
+            "table_peeks": 0,
+            "ui_events": 0,
+            "shot_clock_timeouts": 0,
+            "rebuys_accepted": 0,
+            "rebuys_declined": 0,
+        }
         self._reveal_all_cards = bool(reveal_all_cards) if mode == "tournament_spectator" else False
         self.seat_token, self._lock, self.state_version = secrets.token_urlsafe(24), threading.RLock(), 0
 
-        # STRICT SECRET-SEED ISOLATION: seed is ALWAYS None (secrets.randbits(64) internally).
-        self.manager = TournamentManager(config=t_cfg, bot_policies=bot_policies, human_player_id=human_id, seed=None, auto_advance_bot_tables=(mode == "tournament"))
+        # STRICT SECRET-SEED ISOLATION: never stored on self or emitted in any state/log.
+        self.manager = TournamentManager(config=t_cfg, bot_policies=bot_policies, human_player_id=human_id, seed=eff_seed, auto_advance_bot_tables=(mode == "tournament"))
         self._turn_started_monotonic: float | None = None
         self._shot_clock_deadline_monotonic: float | None = None
         self._shot_clock_deadline_ms: int | None = None
@@ -254,6 +289,10 @@ class TournamentSession:
         if not is_timeout:
             self._viewed_table_id = htid
         rec = self.manager.submit_human_action(action)
+        if is_timeout:
+            self.telemetry_counters["shot_clock_timeouts"] += 1
+        else:
+            self.telemetry_counters["actions_submitted"] += 1
         self._last_timeout_applied = is_timeout
         self._sync_post_mutation_locked({(htid, act_idx): (source, lat)})
         self._arm_human_turn_timer_locked()
@@ -308,8 +347,44 @@ class TournamentSession:
             tid = _val_int(table_id, "table_id")
             if tid not in self.manager.tables:
                 raise ValueError(f"Unknown table_id: {tid}")
+            self.telemetry_counters["table_peeks"] += 1
             self._viewed_table_id, self.state_version = tid, self.state_version + 1
             return {"tournament_id": self.tournament_id, "viewed_table_id": tid, "state": self.build_client_state(token)}
+
+    def record_ui_event(self, token: str | None, event_type: str, details: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        with self._lock:
+            self.verify_token(token)
+            if not isinstance(event_type, str) or not event_type.strip():
+                raise ValueError("event_type must be a non-empty string")
+            evt = event_type.strip()
+            if details is not None and not isinstance(details, Mapping):
+                raise ValueError("details must be a Mapping or None")
+            details_dict = dict(details) if details is not None else {}
+
+            mutated = False
+            if evt == "card_style" and "card_style" in details_dict:
+                cs = details_dict["card_style"]
+                if cs not in ("two_color", "four_color"):
+                    raise ValueError(f"card_style must be 'two_color' or 'four_color', got {cs!r}")
+                if self.benchmark_settings["card_style"] != cs:
+                    self.benchmark_settings["card_style"] = cs
+                    mutated = True
+            elif evt == "hotkeys_enabled" and "hotkeys_enabled" in details_dict:
+                hk = _val_bool(details_dict["hotkeys_enabled"], "hotkeys_enabled")
+                if self.benchmark_settings["hotkeys_enabled"] != hk:
+                    self.benchmark_settings["hotkeys_enabled"] = hk
+                    mutated = True
+            elif evt == "confirm_allin_modal" and "confirm_allin_modal" in details_dict:
+                cam = _val_bool(details_dict["confirm_allin_modal"], "confirm_allin_modal")
+                if self.benchmark_settings["confirm_allin_modal"] != cam:
+                    self.benchmark_settings["confirm_allin_modal"] = cam
+                    mutated = True
+
+            self.telemetry_counters["ui_events"] += 1
+            self.telemetry.log_tournament_event(self.tournament_id, "ui_event", {"round_number": self.manager.round_number, "ui_event_type": evt, "details": details_dict})
+            if mutated:
+                self.state_version += 1
+            return {"ok": True, "tournament_id": self.tournament_id, "event_type": evt, "mutated": mutated, "telemetry_counters": dict(self.telemetry_counters)}
 
     def resolve_human_rebuy(self, token: str | None, accept: bool) -> dict[str, Any]:
         with self._lock:
@@ -320,9 +395,11 @@ class TournamentSession:
             self._clear_turn_timer_locked()
             if acc:
                 self.manager.accept_human_rebuy()
+                self.telemetry_counters["rebuys_accepted"] += 1
             else:
                 self._log_human_rebuy_declined_locked()
                 self.manager.decline_human_rebuy()
+                self.telemetry_counters["rebuys_declined"] += 1
             self._sync_post_mutation_locked()
             self._viewed_table_id, self.state_version = self._default_viewed_table_id_locked(), self.state_version + 1
             return {"tournament_id": self.tournament_id, "accepted": acc, "state": self.build_client_state(token)}
@@ -344,6 +421,7 @@ class TournamentSession:
             if self.manager.status == "awaiting_human_rebuy":
                 self._log_human_rebuy_declined_locked()
                 self.manager.decline_human_rebuy()
+                self.telemetry_counters["rebuys_declined"] += 1
                 self._sync_post_mutation_locked()
             while self.manager.status != "completed":
                 if self.manager.round_number >= limit:
@@ -448,7 +526,49 @@ class TournamentSession:
                 dead_ms = self._shot_clock_deadline_ms
                 rem_ms = int(round(max(0.0, self._shot_clock_deadline_monotonic - time.monotonic()) * 1000.0))
             recent_moves = [{"player_id": mv.player_id, "display_name": self._display_name(mv.player_id), "is_human": mv.player_id == self.human_player_id, **_move_dict(mv)} for mv in mgr.table_moves[-RECENT_MOVES_LIMIT:]]
-            return {"session_kind": "tournament", "tournament_id": self.tournament_id, "state_version": self.state_version, "mode": self.mode, "status": mgr.status, "round_number": mgr.round_number, "viewed_table_id": eff_tid, "reveal_all_cards": self.reveal_all_cards, "blind_level": {"level": lvl.level, "sb": lvl.sb, "bb": lvl.bb, "ante": lvl.ante, "hands_per_level": mgr.schedule.hands_per_level, "hands_remaining_in_level": mgr.schedule.hands_remaining_in_level(rn)}, "rebuy_info": {"is_open": bool(mgr.schedule.is_rebuy_open(rn)) and mgr.status != "completed", "rebuy_max_level": mgr.schedule.rebuy_max_level, "max_rebuys_per_player": mgr.config.max_rebuys_per_player, "allow_bot_rebuys": mgr.config.allow_bot_rebuys, "human_unlimited_rebuys": mgr.config.human_unlimited_rebuys, "human_rebuys_used": h_rebuys, "human_can_rebuy_now": mgr.status == "awaiting_human_rebuy", "total_rebuys": mgr.total_rebuys}, "prize_pool": {"buy_in": pp.buy_in, "total_entries": pp.total_entries, "total_prize_pool": pp.total_prize_pool, "place_payouts": pp.place_payouts()}, "tables_overview": tables_overview, "human_status": human_status, "latest_human_move": dict(self.latest_human_move) if self.latest_human_move else None, "recent_moves": recent_moves, "standings": standings, "champion": champ, "shot_clock": {"enabled": bool(self.shot_clock_sec and self.shot_clock_sec > 0.0), "duration_sec": self.shot_clock_sec, "remaining_ms": rem_ms, "deadline_ms": dead_ms}, "last_timeout_applied": self._last_timeout_applied, "viewed_table": self._build_viewed_table_locked(eff_tid)}
+            return {"session_kind": "tournament", "tournament_id": self.tournament_id, "state_version": self.state_version, "mode": self.mode, "status": mgr.status, "round_number": mgr.round_number, "viewed_table_id": eff_tid, "reveal_all_cards": self.reveal_all_cards, "blind_level": {"level": lvl.level, "sb": lvl.sb, "bb": lvl.bb, "ante": lvl.ante, "hands_per_level": mgr.schedule.hands_per_level, "hands_remaining_in_level": mgr.schedule.hands_remaining_in_level(rn)}, "rebuy_info": {"is_open": bool(mgr.schedule.is_rebuy_open(rn)) and mgr.status != "completed", "rebuy_max_level": mgr.schedule.rebuy_max_level, "max_rebuys_per_player": mgr.config.max_rebuys_per_player, "allow_bot_rebuys": mgr.config.allow_bot_rebuys, "human_unlimited_rebuys": mgr.config.human_unlimited_rebuys, "human_rebuys_used": h_rebuys, "human_can_rebuy_now": mgr.status == "awaiting_human_rebuy", "total_rebuys": mgr.total_rebuys}, "prize_pool": {"buy_in": pp.buy_in, "total_entries": pp.total_entries, "total_prize_pool": pp.total_prize_pool, "place_payouts": pp.place_payouts()}, "tables_overview": tables_overview, "human_status": human_status, "latest_human_move": dict(self.latest_human_move) if self.latest_human_move else None, "recent_moves": recent_moves, "standings": standings, "champion": champ, "shot_clock": {"enabled": bool(self.shot_clock_sec and self.shot_clock_sec > 0.0), "duration_sec": self.shot_clock_sec, "remaining_ms": rem_ms, "deadline_ms": dead_ms}, "last_timeout_applied": self._last_timeout_applied, "benchmark_settings": dict(self.benchmark_settings), "viewed_table": self._build_viewed_table_locked(eff_tid)}
+
+    def build_ground_truth(self) -> dict[str, Any]:
+        """Build authoritative tournament state + telemetry counters (admin-only, zero seeds)."""
+        with self._lock:
+            mgr = self.manager
+            rn = max(1, mgr.round_number)
+            lvl, pp, standings = mgr.schedule.level_for_round(rn), mgr.prize_pool, self._build_standings_locked()
+            by_pid, active_tids = {r["player_id"]: r for r in standings}, self._active_table_ids_locked()
+            final_tid = active_tids[0] if len(active_tids) == 1 else None
+            tables_overview = [{"table_id": tid, "is_final_table": tid == final_tid, "num_seated": sum(1 for s in eng.seats if s.occupied), "hand_in_progress": eng.hand_in_progress, "has_human": mgr.human_table_id == tid, "street": eng.street.name, "total_pot": eng.total_pot} for tid, eng in sorted(mgr.tables.items())]
+            starting_stack = mgr.config.starting_stack
+            if self.human_player_id is None:
+                human_status = {"is_present": False, "player_id": None, "active": False, "eliminated": False, "table_id": None, "seat_idx": None, "starting_stack": starting_stack, "stack": 0, "buy_ins": 0, "rebuys_used": 0, "finish_place": None, "payout": 0, "net_profit": 0, "chip_delta_from_buyins": 0, "reward_bb": 0.0}
+            else:
+                h_id, htid, hseat = self.human_player_id, mgr.human_table_id, mgr.human_seat
+                h_elim, h_row, h_rebuys = any(e.player_id == h_id for e in mgr.eliminations), by_pid.get(h_id, {}), mgr.player_rebuys.get(h_id, 0)
+                h_stk = mgr.tables[htid].seats[hseat].stack if (htid is not None and hseat is not None) else 0
+                h_done = h_elim or mgr.champion_id == h_id
+                buy_ins = 1 + h_rebuys
+                chip_delta = h_stk - (buy_ins * starting_stack)
+                reward_bb = float(chip_delta) / float(lvl.bb) if lvl.bb > 0 else 0.0
+                human_status = {"is_present": True, "player_id": h_id, "active": (htid is not None) and not h_elim, "eliminated": h_elim, "table_id": htid, "seat_idx": hseat, "starting_stack": starting_stack, "stack": h_stk, "buy_ins": buy_ins, "rebuys_used": h_rebuys, "finish_place": h_row.get("place") if h_done else None, "payout": h_row.get("payout", 0) if h_done else 0, "net_profit": h_row.get("net_profit", -buy_ins * mgr.config.buy_in), "chip_delta_from_buyins": chip_delta, "reward_bb": reward_bb}
+            champ = None
+            if mgr.champion_id is not None:
+                cr = by_pid[mgr.champion_id]
+                champ = {"player_id": mgr.champion_id, "display_name": self._display_name(mgr.champion_id), "is_human": mgr.champion_id == self.human_player_id, "bot_type": self._player_bot_types.get(mgr.champion_id), "final_stack": cr["stack"], "payout": cr["payout"], "rebuys_used": cr["rebuys_used"], "net_profit": cr["net_profit"], "rounds_played": mgr.round_number}
+            return {
+                "tournament_id": self.tournament_id,
+                "state_version": self.state_version,
+                "mode": self.mode,
+                "status": mgr.status,
+                "round_number": mgr.round_number,
+                "blind_level": {"level": lvl.level, "sb": lvl.sb, "bb": lvl.bb, "ante": lvl.ante, "hands_per_level": mgr.schedule.hands_per_level, "hands_remaining_in_level": mgr.schedule.hands_remaining_in_level(rn)},
+                "viewed_table_id": self._viewed_table_id,
+                "prize_pool": {"buy_in": pp.buy_in, "total_entries": pp.total_entries, "total_prize_pool": pp.total_prize_pool, "place_payouts": pp.place_payouts()},
+                "human_status": human_status,
+                "standings": standings,
+                "champion": champ,
+                "tables_overview": tables_overview,
+                "benchmark_settings": dict(self.benchmark_settings),
+                "telemetry_counters": dict(self.telemetry_counters),
+            }
 
     def _filtered_hand_summary_dict_locked(self, pub: PublicTableHandSummary) -> dict[str, Any]:
         data = copy.deepcopy(pub.to_dict())
@@ -502,10 +622,17 @@ class TournamentSessionManager:
             return len(self._tournaments)
 
     def create_tournament(self, **kwargs: Any) -> TournamentSession:
-        if "seed" in kwargs:
+        if "seed" in kwargs or "_admin_seed" in kwargs:
             raise ValueError("Client seed is strictly prohibited on tournament creation")
         with self._lock:
             session = TournamentSession(config=self.config, telemetry=self.telemetry, policy_cache=self._policy_cache, **kwargs)
+            self._tournaments[session.tournament_id] = session
+            return session
+
+    def create_admin_tournament(self, seed: int | None = None, benchmark_settings: Mapping[str, Any] | None = None, **kwargs: Any) -> TournamentSession:
+        resolved_seed = None if seed is None else _val_int(seed, "seed")
+        with self._lock:
+            session = TournamentSession(config=self.config, telemetry=self.telemetry, policy_cache=self._policy_cache, benchmark_settings=benchmark_settings, _admin_seed=resolved_seed, **kwargs)
             self._tournaments[session.tournament_id] = session
             return session
 

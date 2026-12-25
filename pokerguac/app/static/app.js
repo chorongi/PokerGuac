@@ -20,6 +20,7 @@
 
   const state = {
     sessionKind: "session", // "session" | "tournament"
+    urlBenchmarkMode: false,
     sessionId: null,
     tournamentId: null,
     seatToken: null,
@@ -159,6 +160,9 @@
     dom.tournPlayersPill = $("tourn-players-pill");
     dom.tournPoolPill = $("tourn-pool-pill");
     dom.tournTableBar = $("tourn-table-bar");
+    dom.btnPrevTable = $("btn-prev-table");
+    dom.tournTablePills = $("tourn-table-pills");
+    dom.btnNextTable = $("btn-next-table");
 
     dom.tournBanners = $("tourn-banners");
     dom.tournPeekBanner = $("tourn-peek-banner");
@@ -254,7 +258,27 @@
   }
 
   async function sendUiEvent(payload) {
-    if (!state.sessionId || !state.seatToken) return null;
+    if (!state.seatToken) return null;
+    if (state.sessionKind === "tournament" && state.tournamentId) {
+      const evtType = String((payload && (payload.event_type || payload.event || payload.type)) || "ui_event");
+      const details = Object.assign({}, (payload && payload.details) || {});
+      if (payload && typeof payload === "object") {
+        Object.keys(payload).forEach((k) => {
+          if (k !== "event_type" && k !== "event" && k !== "type" && k !== "details") {
+            details[k] = payload[k];
+          }
+        });
+      }
+      try {
+        return await apiRequest(`/api/tournaments/${encodeURIComponent(state.tournamentId)}/ui_event`, {
+          method: "POST",
+          body: { event_type: evtType, details },
+        });
+      } catch (_err) {
+        return null;
+      }
+    }
+    if (!state.sessionId) return null;
     try {
       return await apiRequest(`/api/sessions/${encodeURIComponent(state.sessionId)}/ui_event`, {
         method: "POST",
@@ -363,6 +387,17 @@
       }
       state.sessionKind = "tournament";
       state.clientState = nextState;
+      if (nextState.benchmark_settings) {
+        const bs = nextState.benchmark_settings;
+        if (bs.card_style === "four_color") state.uiPrefs.deckStyle = "4color";
+        else if (bs.card_style === "two_color") state.uiPrefs.deckStyle = "2color";
+        if (typeof bs.hotkeys_enabled === "boolean") {
+          state.uiPrefs.hotkeysEnabled = bs.hotkeys_enabled;
+        }
+        if (typeof bs.confirm_allin_modal === "boolean") {
+          state.uiPrefs.confirmAllinModal = bs.confirm_allin_modal;
+        }
+      }
       if (nextState.status === "completed" && state.autoplayActive) {
         stopAutoplay();
       }
@@ -1042,17 +1077,31 @@
   }
 
   function renderTournamentTopBar(cs, view) {
-    dom.appShell.classList.remove("benchmark-mode");
-    const deckStyle = state.uiPrefs.deckStyle || "2color";
+    dom.appShell.classList.toggle("benchmark-mode", Boolean(state.urlBenchmarkMode));
+    const bs = cs.benchmark_settings || {};
+    const deckStyle =
+      bs.card_style === "four_color"
+        ? "4color"
+        : bs.card_style === "two_color"
+          ? "2color"
+          : state.uiPrefs.deckStyle || "2color";
     dom.appShell.classList.toggle("deck-4color", deckStyle === "4color");
     dom.appShell.classList.toggle("deck-2color", deckStyle !== "4color");
     dom.deckStyleLabel.textContent = deckStyle === "4color" ? "4-Color" : "2-Color";
 
     const isTournSpec = cs.mode === "tournament_spectator";
-    const hotkeysEnabled = Boolean(state.uiPrefs.hotkeysEnabled) && !isTournSpec;
-    dom.appShell.classList.toggle("hide-hotkeys", !hotkeysEnabled);
-    dom.hotkeysLabel.textContent = state.uiPrefs.hotkeysEnabled ? "ON" : "OFF";
-    dom.confirmAllinLabel.textContent = state.uiPrefs.confirmAllinModal ? "ON" : "OFF";
+    const hotkeysPref =
+      typeof bs.hotkeys_enabled === "boolean"
+        ? bs.hotkeys_enabled
+        : Boolean(state.uiPrefs.hotkeysEnabled);
+    const confirmAllinPref =
+      typeof bs.confirm_allin_modal === "boolean"
+        ? bs.confirm_allin_modal
+        : Boolean(state.uiPrefs.confirmAllinModal);
+
+    dom.appShell.classList.toggle("hide-hotkeys", !hotkeysPref);
+    dom.hotkeysLabel.textContent = hotkeysPref ? "ON" : "OFF";
+    dom.confirmAllinLabel.textContent = confirmAllinPref ? "ON" : "OFF";
 
     dom.toggleHotkeys.classList.toggle("hidden", isTournSpec);
     dom.toggleConfirmAllin.classList.toggle("hidden", isTournSpec);
@@ -1064,6 +1113,11 @@
     dom.blindsBadge.textContent =
       `${view.sb} / ${view.bb}` + (view.ante ? ` (${view.ante} BBA)` : "");
     dom.unitsLabel.textContent = state.unitMode === "bb" ? "BB" : "Chips";
+  }
+
+  function getNavigableTournamentTables(cs) {
+    const tables = Array.isArray(cs && cs.tables_overview) ? cs.tables_overview : [];
+    return tables.filter((tbl) => !(tbl.num_seated === 0 && tbl.table_id !== cs.viewed_table_id));
   }
 
   function renderTournamentStrip(cs) {
@@ -1100,12 +1154,13 @@
       `Pool: ${Number(pp.total_prize_pool || 0).toLocaleString("en-US")}` +
       (topStr ? ` (${topStr})` : "");
 
-    dom.tournTableBar.innerHTML = "";
-    const tables = Array.isArray(cs.tables_overview) ? cs.tables_overview : [];
-    tables.forEach((tbl) => {
-      if (tbl.num_seated === 0 && tbl.table_id !== cs.viewed_table_id) {
-        return;
-      }
+    const activeTables = getNavigableTournamentTables(cs);
+    const navDisabled = activeTables.length <= 1;
+    if (dom.btnPrevTable) dom.btnPrevTable.disabled = navDisabled;
+    if (dom.btnNextTable) dom.btnNextTable.disabled = navDisabled;
+
+    dom.tournTablePills.innerHTML = "";
+    activeTables.forEach((tbl) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "tourn-table-tab";
@@ -1130,7 +1185,7 @@
         btn.appendChild(you);
       }
       btn.addEventListener("click", () => handleSelectTournamentTable(tbl.table_id));
-      dom.tournTableBar.appendChild(btn);
+      dom.tournTablePills.appendChild(btn);
     });
   }
 
@@ -1605,16 +1660,14 @@
         `Invalid bet (${legal.min_raise_to}..${legal.max_raise_to})`,
         true
       );
-      if (state.sessionKind === "session") {
-        await sendUiEvent({
-          event_type: "invalid_bet_input",
-          details: {
-            raw_value: rawStr,
-            min_raise_to: legal.min_raise_to,
-            max_raise_to: legal.max_raise_to,
-          },
-        });
-      }
+      await sendUiEvent({
+        event_type: "invalid_bet_input",
+        details: {
+          raw_value: rawStr,
+          min_raise_to: legal.min_raise_to,
+          max_raise_to: legal.max_raise_to,
+        },
+      });
       return;
     }
 
@@ -1871,6 +1924,31 @@
     }
   }
 
+  async function cycleTournamentTable(delta) {
+    const cs = state.clientState;
+    if (!cs || cs.session_kind !== "tournament" || !state.tournamentId || !state.seatToken) {
+      return;
+    }
+    if (state.busyRequest) return;
+    const tables = getNavigableTournamentTables(cs);
+    if (tables.length <= 1) return;
+    const curIdx = tables.findIndex((t) => t.table_id === cs.viewed_table_id);
+    const baseIdx = curIdx >= 0 ? curIdx : 0;
+    const nextIdx = (baseIdx + delta + tables.length) % tables.length;
+    const targetTableId = tables[nextIdx].table_id;
+    if (targetTableId === cs.viewed_table_id) return;
+    const prevTableId = cs.viewed_table_id;
+    await handleSelectTournamentTable(targetTableId);
+    await sendUiEvent({
+      event_type: "table_cycle",
+      details: {
+        delta,
+        from_table_id: prevTableId,
+        to_table_id: targetTableId,
+      },
+    });
+  }
+
   async function handleTournamentRebuy(accept) {
     if (!state.tournamentId || !state.seatToken || state.busyRequest) return;
     dom.tournRebuyError.classList.add("hidden");
@@ -1984,6 +2062,24 @@
     state.lastHistoryCount = -1;
     dom.winnerModal.classList.add("hidden");
     dom.tournamentResultsModal.classList.add("hidden");
+    if (state.uiPrefs.deckStyle === "4color") {
+      await sendUiEvent({ event_type: "card_style", details: { card_style: "four_color" } });
+      if (res.state && res.state.benchmark_settings) {
+        res.state.benchmark_settings.card_style = "four_color";
+      }
+    }
+    if (state.uiPrefs.hotkeysEnabled === false) {
+      await sendUiEvent({ event_type: "hotkeys_enabled", details: { hotkeys_enabled: false } });
+      if (res.state && res.state.benchmark_settings) {
+        res.state.benchmark_settings.hotkeys_enabled = false;
+      }
+    }
+    if (state.uiPrefs.confirmAllinModal === true) {
+      await sendUiEvent({ event_type: "confirm_allin_modal", details: { confirm_allin_modal: true } });
+      if (res.state && res.state.benchmark_settings) {
+        res.state.benchmark_settings.confirm_allin_modal = true;
+      }
+    }
     applyClientState(res.state);
     connectWebSocket();
   }
@@ -2217,8 +2313,13 @@
       const cs = state.clientState;
       if (!cs) return;
       if (cs.session_kind === "tournament") {
-        state.uiPrefs.deckStyle = state.uiPrefs.deckStyle === "2color" ? "4color" : "2color";
-        renderAll();
+        const nextStyle = state.uiPrefs.deckStyle === "2color" ? "4color" : "2color";
+        state.uiPrefs.deckStyle = nextStyle;
+        await sendUiEvent({
+          event_type: "card_style",
+          details: { card_style: nextStyle === "4color" ? "four_color" : "two_color" },
+        });
+        await refreshState();
         return;
       }
       const cur = (cs.benchmark_settings && cs.benchmark_settings.deck_style) || "2color";
@@ -2231,8 +2332,13 @@
       const cs = state.clientState;
       if (!cs) return;
       if (cs.session_kind === "tournament") {
-        state.uiPrefs.hotkeysEnabled = !state.uiPrefs.hotkeysEnabled;
-        renderAll();
+        const nextVal = !state.uiPrefs.hotkeysEnabled;
+        state.uiPrefs.hotkeysEnabled = nextVal;
+        await sendUiEvent({
+          event_type: "hotkeys_enabled",
+          details: { hotkeys_enabled: nextVal },
+        });
+        await refreshState();
         return;
       }
       const cur = Boolean(cs.benchmark_settings && cs.benchmark_settings.hotkeys_enabled);
@@ -2244,8 +2350,13 @@
       const cs = state.clientState;
       if (!cs) return;
       if (cs.session_kind === "tournament") {
-        state.uiPrefs.confirmAllinModal = !state.uiPrefs.confirmAllinModal;
-        renderAll();
+        const nextVal = !state.uiPrefs.confirmAllinModal;
+        state.uiPrefs.confirmAllinModal = nextVal;
+        await sendUiEvent({
+          event_type: "confirm_allin_modal",
+          details: { confirm_allin_modal: nextVal },
+        });
+        await refreshState();
         return;
       }
       const cur = Boolean(cs.benchmark_settings && cs.benchmark_settings.confirm_allin_modal);
@@ -2254,6 +2365,12 @@
     });
 
     // Tournament controls & modals
+    if (dom.btnPrevTable) {
+      dom.btnPrevTable.addEventListener("click", () => cycleTournamentTable(-1));
+    }
+    if (dom.btnNextTable) {
+      dom.btnNextTable.addEventListener("click", () => cycleTournamentTable(1));
+    }
     dom.btnReturnMyTable.addEventListener("click", () => {
       const hs = state.clientState && state.clientState.human_status;
       if (hs && hs.table_id !== null && hs.table_id !== undefined) {
@@ -2397,13 +2514,6 @@
 
       const cs = state.clientState;
       if (!cs) return;
-      if (cs.session_kind === "tournament") {
-        if (cs.status !== "in_round" || cs.mode === "tournament_spectator") return;
-        if (!state.uiPrefs.hotkeysEnabled) return;
-      } else {
-        if (cs.game_over || cs.mode === "spectator") return;
-        if (!cs.benchmark_settings || !cs.benchmark_settings.hotkeys_enabled) return;
-      }
       if (!dom.newTableModal.classList.contains("hidden")) return;
       if (!dom.confirmAllinModal.classList.contains("hidden")) return;
       if (!dom.tournamentRebuyModal.classList.contains("hidden")) return;
@@ -2415,6 +2525,30 @@
       }
 
       const key = ev.key.toLowerCase();
+      if (cs.session_kind === "tournament") {
+        const hotkeysEnabled = Boolean(
+          (cs.benchmark_settings && typeof cs.benchmark_settings.hotkeys_enabled === "boolean")
+            ? cs.benchmark_settings.hotkeys_enabled
+            : state.uiPrefs.hotkeysEnabled
+        );
+        if (!hotkeysEnabled) return;
+
+        if (key === "q") {
+          ev.preventDefault();
+          cycleTournamentTable(-1);
+          return;
+        }
+        if (key === "r") {
+          ev.preventDefault();
+          cycleTournamentTable(1);
+          return;
+        }
+        if (cs.status !== "in_round" || cs.mode === "tournament_spectator") return;
+      } else {
+        if (cs.game_over || cs.mode === "spectator") return;
+        if (!cs.benchmark_settings || !cs.benchmark_settings.hotkeys_enabled) return;
+      }
+
       if (key === "f") {
         ev.preventDefault();
         handleDiscreteClick(0);
@@ -2433,7 +2567,7 @@
       } else if (key === "a") {
         ev.preventDefault();
         handleDiscreteClick(5);
-      } else if (key === "r") {
+      } else if (key === "b") {
         if (!dom.betInput.disabled) {
           ev.preventDefault();
           dom.betInput.focus();
@@ -2450,6 +2584,7 @@
 
     const params = new URLSearchParams(window.location.search);
     const paramMode = params.get("mode");
+    state.urlBenchmarkMode = paramMode === "benchmark";
     const existingSid = params.get("session_id");
     const existingTid = params.get("tournament_id");
     const existingToken = params.get("token");

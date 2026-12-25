@@ -178,6 +178,27 @@ class TournamentStepRequest(BaseModel):
     table_id: int | None = None
 
 
+class TournamentUIEventRequest(BaseModel):
+    """Payload for ``POST /api/tournaments/{tournament_id}/ui_event``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_type: str
+    details: dict[str, Any] | None = None
+
+
+class AdminCreateTournamentRequest(CreateTournamentRequest):
+    """Privileged payload for ``POST /api/admin/tournaments``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seed: int | None = None
+    card_style: Literal["two_color", "four_color"] = "two_color"
+    hotkeys_enabled: bool = True
+    confirm_allin_modal: bool = False
+    benchmark_settings: dict[str, Any] | None = None
+
+
 class _WebSocketHub:
     """Per-session notification queues waking connected WebSocket streams on state mutations."""
 
@@ -957,6 +978,95 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             },
         )
 
+    @app.post("/api/tournaments/{tournament_id}/ui_event")
+    async def post_tournament_ui_event(
+        tournament_id: str,
+        body: TournamentUIEventRequest,
+        x_seat_token: str | None = Header(default=None, alias="X-Seat-Token"),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        tournament = _lookup_tournament_or_404(tournament_manager, tournament_id)
+        resolved_token = _resolve_seat_token(x_seat_token, token)
+        try:
+            result = tournament.record_ui_event(
+                resolved_token,
+                event_type=body.event_type,
+                details=body.details,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if result.get("mutated"):
+            tournament_ws_hub.notify(tournament_id, tournament.state_version)
+        return result
+
+    @app.post("/api/admin/tournaments")
+    async def post_admin_create_tournament(
+        body: AdminCreateTournamentRequest | None = Body(default=None),
+        x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    ) -> dict[str, Any]:
+        _verify_admin_header(x_admin_token, cfg.admin_token)
+        req = body if body is not None else AdminCreateTournamentRequest()
+        bs: dict[str, Any] = {}
+        if req.benchmark_settings is not None:
+            bs.update(req.benchmark_settings)
+        if "card_style" in req.model_fields_set or "card_style" not in bs:
+            bs["card_style"] = req.card_style
+        if "hotkeys_enabled" in req.model_fields_set or "hotkeys_enabled" not in bs:
+            bs["hotkeys_enabled"] = req.hotkeys_enabled
+        if "confirm_allin_modal" in req.model_fields_set or "confirm_allin_modal" not in bs:
+            bs["confirm_allin_modal"] = req.confirm_allin_modal
+
+        try:
+            tournament = tournament_manager.create_admin_tournament(
+                seed=req.seed,
+                benchmark_settings=bs,
+                mode=req.mode,
+                num_players=req.num_players,
+                max_seats=req.max_seats,
+                starting_stack=req.starting_stack,
+                buy_in=req.buy_in,
+                hands_per_level=req.hands_per_level,
+                rebuy_max_level=req.rebuy_max_level,
+                max_rebuys_per_player=req.max_rebuys_per_player,
+                allow_bot_rebuys=req.allow_bot_rebuys,
+                bot_rebuy_prob=req.bot_rebuy_prob,
+                human_unlimited_rebuys=req.human_unlimited_rebuys,
+                bot_type=req.bot_type,
+                bot_types=req.bot_types,
+                bot_lineup=req.bot_lineup,
+                shot_clock_sec=req.shot_clock_sec,
+                reveal_all_cards=req.reveal_all_cards,
+                allow_remote_checkpoints=req.allow_remote_checkpoints,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        token = tournament.seat_token
+        return {
+            "tournament_id": tournament.tournament_id,
+            "seat_token": token,
+            "state": tournament.build_client_state(token),
+            "ground_truth": tournament.build_ground_truth(),
+        }
+
+    @app.get("/api/admin/tournaments/{tournament_id}/ground_truth")
+    async def get_admin_tournament_ground_truth(
+        tournament_id: str,
+        x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    ) -> dict[str, Any]:
+        _verify_admin_header(x_admin_token, cfg.admin_token)
+        tournament = _lookup_tournament_or_404(tournament_manager, tournament_id)
+        if tournament.check_shot_clock():
+            tournament_ws_hub.notify(tournament_id, tournament.state_version)
+        return tournament.build_ground_truth()
+
     @app.websocket("/ws/tournaments/{tournament_id}")
     async def websocket_tournament(
         websocket: WebSocket,
@@ -1116,6 +1226,8 @@ __all__ = [
     "TournamentRebuyRequest",
     "TournamentSimulateRequest",
     "TournamentStepRequest",
+    "TournamentUIEventRequest",
+    "AdminCreateTournamentRequest",
     "create_app",
     "main",
 ]

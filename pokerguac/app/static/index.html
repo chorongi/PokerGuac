@@ -52,7 +52,11 @@
         <span id="tourn-players-pill" class="tourn-pill" data-testid="tourn-players-pill">18 / 18 Players</span>
         <span id="tourn-pool-pill" class="tourn-pill tourn-pill-pool" data-testid="tourn-pool-pill">Pool: 1,800</span>
       </div>
-      <div id="tourn-table-bar" class="tourn-table-bar" data-testid="tourn-table-bar"></div>
+      <div id="tourn-table-bar" class="tourn-table-bar" data-testid="tourn-table-bar">
+        <button type="button" id="btn-prev-table" class="tourn-nav-btn" data-testid="btn-prev-table" title="View previous table counter-clockwise (Q)">&#9664; Prev <span class="hotkey-hint">Q</span></button>
+        <div id="tourn-table-pills" class="tourn-table-pills" data-testid="tourn-table-pills"></div>
+        <button type="button" id="btn-next-table" class="tourn-nav-btn" data-testid="btn-next-table" title="View next table clockwise (R)">Next &#9654; <span class="hotkey-hint">R</span></button>
+      </div>
     </div>
 
     <!-- Main Workspace -->
@@ -165,7 +169,7 @@
 
             <div class="control-row-sizing">
               <div class="sizing-group">
-                <label for="bet-input" class="sizing-label">Raise To</label>
+                <label for="bet-input" class="sizing-label">Raise To <span class="hotkey-hint">B</span></label>
                 <input type="range" id="bet-slider" class="bet-slider" data-testid="bet-slider" min="0" max="0" step="1" value="0">
                 <input type="number" id="bet-input" class="bet-input" data-testid="bet-input" min="0" max="0" step="1" value="0">
                 <div class="control-btn-wrap" data-control="btn-raise-submit">

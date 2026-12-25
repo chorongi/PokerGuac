@@ -348,10 +348,41 @@ def test_offline_static_tournament_controls_and_benchmark_non_regression(tmp_pat
     client = TestClient(app)
 
     index_html = client.get("/").text
-    for marker in ('value="tournament"', 'value="tournament_spectator"', 'value="benchmark"', 'data-testid="tournament-strip"', 'data-testid="tourn-table-bar"', 'data-testid="tournament-standings-panel"', 'data-testid="tournament-rebuy-modal"', 'data-testid="tournament-bust-modal"', 'data-testid="tournament-results-modal"'):
+    for marker in (
+        'value="tournament"',
+        'value="tournament_spectator"',
+        'value="benchmark"',
+        'data-testid="tournament-strip"',
+        'data-testid="tourn-table-bar"',
+        'id="btn-prev-table"',
+        'id="btn-next-table"',
+        'id="tourn-table-pills"',
+        '<span class="hotkey-hint">Q</span>',
+        '<span class="hotkey-hint">R</span>',
+        '<span class="hotkey-hint">B</span>',
+        'data-testid="tournament-standings-panel"',
+        'data-testid="tournament-rebuy-modal"',
+        'data-testid="tournament-bust-modal"',
+        'data-testid="tournament-results-modal"',
+    ):
         assert marker in index_html
-    assert "/api/tournaments" in client.get("/static/app.js").text and "/ws/tournaments/" in client.get("/static/app.js").text
-    assert ".tournament-strip" in client.get("/static/styles.css").text
+
+    app_js = client.get("/static/app.js").text
+    for js_marker in (
+        "/api/tournaments",
+        "/ws/tournaments/",
+        "/ui_event",
+        "urlBenchmarkMode",
+        "cycleTournamentTable",
+        'key === "q"',
+        'key === "r"',
+        'key === "b"',
+    ):
+        assert js_marker in app_js
+
+    styles_css = client.get("/static/styles.css").text
+    for css_marker in (".tournament-strip", "#btn-prev-table", "#btn-next-table", ".app-shell.benchmark-mode .tournament-strip"):
+        assert css_marker in styles_css
 
     for file_path in sorted(STATIC_DIR.rglob("*")):
         if file_path.is_file() and file_path.suffix.lower() in {".html", ".css", ".js", ".svg", ".json", ".txt"}:
@@ -359,3 +390,115 @@ def test_offline_static_tournament_controls_and_benchmark_non_regression(tmp_pat
 
     bench = client.post("/api/sessions", json={"mode": "benchmark", "num_players": 2, "human_seat": 0, "seed": 55})
     assert bench.status_code == 200 and bench.json()["state"]["benchmark_settings"]["viewport"] == "1280x800"
+
+
+def test_admin_tournament_creation_deterministic_seed_and_ground_truth(tmp_path: Path) -> None:
+    admin_tok = "phase6-admin-secret"
+    app = create_app(AppConfig(log_dir=tmp_path / "logs", admin_token=admin_tok))
+    client = TestClient(app)
+
+    # Public endpoint still rejects 'seed' with 422
+    pub_seed = client.post("/api/tournaments", json={"mode": "tournament", "num_players": 18, "seed": 12345})
+    assert pub_seed.status_code == 422
+
+    # Admin create requires X-Admin-Token
+    payload = {
+        "mode": "tournament",
+        "num_players": 18,
+        "max_seats": 9,
+        "starting_stack": 10_000,
+        "bot_lineup": ["tag", "lag", "nit", "calling_station"],
+        "seed": 424242,
+        "card_style": "four_color",
+        "hotkeys_enabled": False,
+        "confirm_allin_modal": True,
+    }
+    for bad_hdrs in ({}, {"X-Admin-Token": "wrong-admin"}):
+        assert client.post("/api/admin/tournaments", headers=bad_hdrs, json=payload).status_code in (401, 403)
+
+    r1 = client.post("/api/admin/tournaments", headers={"X-Admin-Token": admin_tok}, json=payload)
+    r2 = client.post("/api/admin/tournaments", headers={"X-Admin-Token": admin_tok}, json=payload)
+    assert r1.status_code == 200, r1.text
+    assert r2.status_code == 200, r2.text
+    assert '"seed"' not in r1.text.lower() and '"seed"' not in r2.text.lower()
+
+    d1, d2 = r1.json(), r2.json()
+    _assert_no_seed_anywhere(d1, "admin_create_1")
+    _assert_no_seed_anywhere(d2, "admin_create_2")
+
+    # Deterministic round-1 deals across identical admin seeds
+    s1, s2 = d1["state"], d2["state"]
+    assert s1["viewed_table"]["table_id"] == s2["viewed_table"]["table_id"]
+    assert s1["viewed_table"]["button_seat"] == s2["viewed_table"]["button_seat"]
+    assert [
+        (seat["seat_idx"], seat["player_id"], seat["hole_cards"], seat["stack"])
+        for seat in s1["viewed_table"]["seats"]
+    ] == [
+        (seat["seat_idx"], seat["player_id"], seat["hole_cards"], seat["stack"])
+        for seat in s2["viewed_table"]["seats"]
+    ]
+    assert s1["benchmark_settings"]["card_style"] == "four_color"
+    assert s1["benchmark_settings"]["hotkeys_enabled"] is False
+    assert s1["benchmark_settings"]["confirm_allin_modal"] is True
+
+    # GET /api/admin/tournaments/{id}/ground_truth requires X-Admin-Token
+    tid1 = d1["tournament_id"]
+    for bad_hdrs in ({}, {"X-Admin-Token": "wrong-admin"}, {"X-Admin-Token": d1["seat_token"]}):
+        assert client.get(f"/api/admin/tournaments/{tid1}/ground_truth", headers=bad_hdrs).status_code in (401, 403)
+
+    gt_resp = client.get(f"/api/admin/tournaments/{tid1}/ground_truth", headers={"X-Admin-Token": admin_tok})
+    assert gt_resp.status_code == 200, gt_resp.text
+    assert '"seed"' not in gt_resp.text.lower()
+    gt = gt_resp.json()
+    _assert_no_seed_anywhere(gt, "admin_gt")
+    assert gt["tournament_id"] == tid1
+    assert gt["telemetry_counters"]["ui_events"] == 0
+    assert gt["benchmark_settings"]["card_style"] == "four_color"
+
+
+def test_tournament_ui_event_increments_counter_and_logs_seed_free_jsonl(tmp_path: Path) -> None:
+    admin_tok = "phase6-ui-admin"
+    log_dir = tmp_path / "logs"
+    app = create_app(AppConfig(log_dir=log_dir, admin_token=admin_tok))
+    client = TestClient(app)
+
+    created = client.post(
+        "/api/admin/tournaments",
+        headers={"X-Admin-Token": admin_tok},
+        json={"mode": "tournament", "num_players": 18, "max_seats": 9, "seed": 777, "bot_lineup": ["tag", "lag"]},
+    ).json()
+    tid, tok = created["tournament_id"], created["seat_token"]
+
+    assert client.post(f"/api/tournaments/{tid}/ui_event", json={"event_type": "table_cycle", "details": {"delta": 1}}).status_code in (401, 403)
+
+    ui1 = client.post(
+        f"/api/tournaments/{tid}/ui_event",
+        headers={"X-Seat-Token": tok},
+        json={"event_type": "table_cycle", "details": {"delta": 1, "from_table_id": 0, "to_table_id": 1}},
+    )
+    assert ui1.status_code == 200, ui1.text
+    assert ui1.json()["ok"] is True
+    assert ui1.json()["telemetry_counters"]["ui_events"] == 1
+
+    ui2 = client.post(
+        f"/api/tournaments/{tid}/ui_event",
+        headers={"X-Seat-Token": tok},
+        json={"event_type": "card_style", "details": {"card_style": "four_color"}},
+    )
+    assert ui2.status_code == 200, ui2.text
+    assert ui2.json()["mutated"] is True
+    assert ui2.json()["telemetry_counters"]["ui_events"] == 2
+
+    gt = client.get(f"/api/admin/tournaments/{tid}/ground_truth", headers={"X-Admin-Token": admin_tok}).json()
+    assert gt["telemetry_counters"]["ui_events"] == 2
+    assert gt["benchmark_settings"]["card_style"] == "four_color"
+
+    jsonl_path = log_dir / "tournaments" / f"{tid}.jsonl"
+    assert jsonl_path.is_file()
+    records = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    ui_records = [r for r in records if r["event_type"] == "ui_event"]
+    assert len(ui_records) == 2
+    assert [r["ui_event_type"] for r in ui_records] == ["table_cycle", "card_style"]
+    for rec in records:
+        _assert_no_seed_anywhere(rec, "jsonl_ui_record")
+

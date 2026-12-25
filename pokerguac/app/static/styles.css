@@ -1364,6 +1364,49 @@ body {
   gap: 5px;
 }
 
+.tourn-table-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.tourn-nav-btn,
+#btn-prev-table,
+#btn-next-table {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #3a526e;
+  background: #142233;
+  color: var(--text-main);
+  font-family: "PokerSans", sans-serif;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background 0.15s ease, opacity 0.15s ease;
+}
+
+.tourn-nav-btn:hover:not(:disabled),
+#btn-prev-table:hover:not(:disabled),
+#btn-next-table:hover:not(:disabled) {
+  background: #1d3552;
+  border-color: #60a5fa;
+}
+
+.tourn-nav-btn:disabled,
+#btn-prev-table:disabled,
+#btn-next-table:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .tourn-table-tab {
   appearance: none;
   display: inline-flex;
@@ -1680,5 +1723,97 @@ body {
 .tourn-net-neg {
   color: #fca5a5;
 }
+
+/* Compact 1280x800 Benchmark Layout (Single-Table & Multi-Table Tournament) */
+.app-shell.benchmark-mode .top-bar {
+  height: 40px;
+  min-height: 40px;
+  padding: 0 10px;
+}
+
+.app-shell.benchmark-mode .tournament-strip {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  gap: 5px;
+}
+
+.app-shell.benchmark-mode .tourn-pill {
+  padding: 2px 6px;
+  font-size: 10.5px;
+}
+
+.app-shell.benchmark-mode .tourn-nav-btn,
+.app-shell.benchmark-mode #btn-prev-table,
+.app-shell.benchmark-mode #btn-next-table {
+  min-height: 24px;
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.app-shell.benchmark-mode .tourn-table-tab {
+  padding: 2px 7px;
+  font-size: 10.5px;
+}
+
+.app-shell.benchmark-mode .tourn-banners {
+  flex-shrink: 0;
+  padding: 4px 10px 0;
+  gap: 3px;
+}
+
+.app-shell.benchmark-mode .tourn-banner {
+  padding: 4px 10px;
+  font-size: 11.5px;
+}
+
+.app-shell.benchmark-mode .workspace {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.app-shell.benchmark-mode .table-column {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.app-shell.benchmark-mode .table-stage {
+  flex: 1;
+  min-height: 0;
+  padding: 4px 10px;
+}
+
+.app-shell.benchmark-mode .poker-table {
+  min-height: 0;
+  max-height: 100%;
+}
+
+.app-shell.benchmark-mode .table-rail {
+  inset: 12px 20px;
+}
+
+.app-shell.benchmark-mode .table-felt {
+  inset: 22px 32px;
+}
+
+.app-shell.benchmark-mode .table-watermark {
+  display: none;
+}
+
+.app-shell.benchmark-mode .control-bar {
+  flex-shrink: 0;
+  padding: 6px 12px 7px;
+  gap: 4px;
+}
+
+.app-shell.benchmark-mode .control-rows {
+  gap: 5px;
+}
+
+.app-shell.benchmark-mode .act-btn {
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
 
 
