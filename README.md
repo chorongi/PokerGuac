@@ -290,3 +290,9 @@ ANTHROPIC_API_KEY=... pokerguac-visual-eval --adapter anthropic --model claude-s
 OPENROUTER_API_KEY=... pokerguac-visual-eval --adapter openrouter --model qwen/qwen2.5-vl-72b-instruct --coord-space pixel --format single_table --num-deals 3
 OPENROUTER_API_KEY=... pokerguac-visual-eval --adapter openrouter --model qwen/qwen2.5-vl-72b-instruct --coord-space norm1000 --format tournament --num-tournaments 2
 ```
+
+## License
+
+Copyright 2023-2026 Hyukjae Alexander Kwark. Licensed under the [Apache License 2.0](./LICENSE).
+
+Third-party notices for bundled static assets (`DejaVuSans` fonts and playing card deck PNGs) are documented in [`NOTICE`](./NOTICE) and [`pokerguac/app/static/fonts/LICENSE-DejaVu.txt`](./pokerguac/app/static/fonts/LICENSE-DejaVu.txt).

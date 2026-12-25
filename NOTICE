@@ -1,0 +1,20 @@
+PokerGuac
+Copyright 2023-2026 Hyukjae Alexander Kwark
+
+This product is a clean-room Multi-Agent Reinforcement Learning (MARL) NLHE
+framework, server-authoritative Web Poker App, and Visual Computer-Use
+Benchmark licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-Party Bundled Static Asset Notices
+----------------------------------------
+
+1. Bundled UI/Monospace Fonts (pokerguac/app/static/fonts/DejaVuSans*.ttf)
+   DejaVu Fonts (public domain extensions over Bitstream Vera Fonts):
+   Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved.
+   Bitstream Vera is a trademark of Bitstream, Inc.
+   DejaVu changes are in public domain.
+   See pokerguac/app/static/fonts/LICENSE-DejaVu.txt for the full copyright and
+   permission notice.
+
+2. Bundled Playing Card Deck PNGs (assets/poker_deck/*.png)
+   Vector Playing Cards rendered artwork (Public Domain / CC0).

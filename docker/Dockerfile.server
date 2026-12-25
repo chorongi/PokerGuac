@@ -26,7 +26,7 @@ RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/wh
         tqdm \
     && python -c "import torch; assert torch.version.cuda is None, f'Unexpected CUDA build: {torch.__version__}'"
 
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY assets ./assets
 COPY pokerguac ./pokerguac
 

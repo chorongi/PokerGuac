@@ -8,8 +8,9 @@ version = "2.0.0"
 description = "High-throughput 2-9 Player NLHE MARL Framework, Server-Authoritative Web App & Computer-Use Benchmark"
 readme = "README.md"
 requires-python = ">=3.11"
+authors = [{ name = "Hyukjae Alexander Kwark" }]
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "numpy>=1.25",
     "gymnasium>=0.29",
