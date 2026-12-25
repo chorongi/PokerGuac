@@ -25,8 +25,11 @@ venv/
 htmlcov/
 
 # Model checkpoints, RL training logs, Lightning & Comet local runs
-checkpoints/
-logs/
+# (only the .gitkeep placeholders are tracked so fresh clones get user-owned bind-mount dirs)
+checkpoints/*
+!checkpoints/.gitkeep
+logs/*
+!logs/.gitkeep
 lightning_logs/
 .cometml-runs/
 *.ckpt

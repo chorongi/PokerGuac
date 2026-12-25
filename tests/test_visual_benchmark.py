@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import io
 import json
 from pathlib import Path
@@ -28,10 +29,50 @@ from pokerguac.envs.visual import (
     evaluate_visual_tournament,
 )
 from pokerguac.envs.visual.cli import visual_eval_main
+from pokerguac.envs.visual.env import (
+    resolve_admin_token,
+    resolve_sandbox_uds_path,
+    resolve_server_url,
+)
 
-SERVER_URL = "http://127.0.0.1:18080"
-SANDBOX_UDS_PATH = ".docker-run/sandbox.sock"
-ADMIN_TOKEN = "pokerguac-docker-admin-token"
+
+@dataclass(frozen=True)
+class LiveDockerTarget:
+    """Host-side endpoints of the running poker-server + agent-sandbox Docker stack."""
+
+    server_url: str
+    sandbox_uds_path: str
+    admin_token: str
+
+
+@pytest.fixture(scope="module")
+def live_docker() -> LiveDockerTarget:
+    """Resolve live Docker endpoints at test time; skip when the stack or admin token is unavailable."""
+    server_url = resolve_server_url()
+    sandbox_uds_path = str(resolve_sandbox_uds_path())
+    try:
+        with httpx.Client(
+            transport=httpx.HTTPTransport(uds=sandbox_uds_path),
+            base_url="http://sandbox",
+            timeout=5.0,
+        ) as sbx_client:
+            sbx_client.get("/health").raise_for_status()
+    except (httpx.HTTPError, OSError) as exc:
+        pytest.skip(f"agent-sandbox UDS {sandbox_uds_path} unreachable: {exc}")
+    try:
+        with httpx.Client(base_url=server_url, timeout=5.0) as srv_client:
+            srv_client.get("/api/health").raise_for_status()
+    except (httpx.HTTPError, OSError) as exc:
+        pytest.skip(f"poker-server {server_url} not running: {exc}")
+    try:
+        admin_token = resolve_admin_token()
+    except RuntimeError as exc:
+        pytest.skip(f"No admin token available: {exc}")
+    return LiveDockerTarget(
+        server_url=server_url,
+        sandbox_uds_path=sandbox_uds_path,
+        admin_token=admin_token,
+    )
 
 
 def _make_obs(step_idx: int = 0, *, viewport: tuple[int, int] = DEFAULT_VIEWPORT) -> VisualObservation:
@@ -398,7 +439,7 @@ def test_openrouter_vlm_wire_contract_fenced_json_coord_spaces_and_redaction() -
     assert "403" in str(exc_info.value) and "[REDACTED]" in str(exc_info.value) and secret not in str(exc_info.value)
 
 
-def test_live_docker_evaluate_visual_single_table_and_tournament() -> None:
+def test_live_docker_evaluate_visual_single_table_and_tournament(live_docker: LiveDockerTarget) -> None:
     """Run rotational single-table and peeking multi-table tournament benchmarks against live Docker stack."""
     st_agent = build_visual_agent("scripted", seed=11)
     st_report = evaluate_visual_single_table(
@@ -409,9 +450,9 @@ def test_live_docker_evaluate_visual_single_table_and_tournament() -> None:
         opponents=("calling_station",),
         base_seed=4200,
         max_visual_steps=40,
-        server_url=SERVER_URL,
-        sandbox_uds_path=SANDBOX_UDS_PATH,
-        admin_token=ADMIN_TOKEN,
+        server_url=live_docker.server_url,
+        sandbox_uds_path=live_docker.sandbox_uds_path,
+        admin_token=live_docker.admin_token,
     )
     assert isinstance(st_report, VisualSingleTableReport)
     assert st_report.total_hands == 2
@@ -434,9 +475,9 @@ def test_live_docker_evaluate_visual_single_table_and_tournament() -> None:
         max_rebuys_per_player=0,
         allow_bot_rebuys=False,
         max_visual_steps=200,
-        server_url=SERVER_URL,
-        sandbox_uds_path=SANDBOX_UDS_PATH,
-        admin_token=ADMIN_TOKEN,
+        server_url=live_docker.server_url,
+        sandbox_uds_path=live_docker.sandbox_uds_path,
+        admin_token=live_docker.admin_token,
     )
     assert isinstance(t_report, VisualTournamentReport)
     assert t_report.num_tournaments == 1
@@ -447,7 +488,9 @@ def test_live_docker_evaluate_visual_single_table_and_tournament() -> None:
     assert "Visual Tournament (9-max BBA)" in t_report.format_summary()
 
 
-def test_live_docker_visual_eval_cli_single_table_and_tournament_json(tmp_path: Path) -> None:
+def test_live_docker_visual_eval_cli_single_table_and_tournament_json(
+    live_docker: LiveDockerTarget, tmp_path: Path
+) -> None:
     """Invoke pokerguac-visual-eval CLI in both modes with --output-json and validate JSON scorecards."""
     st_json = tmp_path / "single_table_report.json"
     rc1 = visual_eval_main(
@@ -459,9 +502,9 @@ def test_live_docker_visual_eval_cli_single_table_and_tournament_json(tmp_path: 
             "--opponents", "calling_station",
             "--seed", "5100",
             "--max-visual-steps", "40",
-            "--server-url", SERVER_URL,
-            "--sandbox-uds", SANDBOX_UDS_PATH,
-            "--admin-token", ADMIN_TOKEN,
+            "--server-url", live_docker.server_url,
+            "--sandbox-uds", live_docker.sandbox_uds_path,
+            "--admin-token", live_docker.admin_token,
             "--output-json", str(st_json),
         ]
     )
@@ -487,9 +530,9 @@ def test_live_docker_visual_eval_cli_single_table_and_tournament_json(tmp_path: 
             "--no-bot-rebuys",
             "--seed", "6200",
             "--max-visual-steps", "200",
-            "--server-url", SERVER_URL,
-            "--sandbox-uds", SANDBOX_UDS_PATH,
-            "--admin-token", ADMIN_TOKEN,
+            "--server-url", live_docker.server_url,
+            "--sandbox-uds", live_docker.sandbox_uds_path,
+            "--admin-token", live_docker.admin_token,
             "--output-json", str(t_json),
         ]
     )

@@ -2,8 +2,8 @@
 set -euo pipefail
 
 export DISPLAY=:99
-SOCKET_DIR="/run/pokerguac"
-SOCKET_PATH="${SOCKET_DIR}/sandbox.sock"
+SOCKET_DIR="${POKERGUAC_SANDBOX_SOCKET_DIR:-/run/pokerguac}"
+SOCKET_PATH="${POKERGUAC_SANDBOX_SOCKET_PATH:-${SOCKET_DIR}/sandbox.sock}"
 
 # Clean up stale Xvfb lock/socket from previous container restarts
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99

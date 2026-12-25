@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -17,10 +19,50 @@ from pokerguac.envs.visual import (
     VisualObservation,
     VisualPokerEnvProtocol,
 )
+from pokerguac.envs.visual.env import (
+    resolve_admin_token,
+    resolve_sandbox_uds_path,
+    resolve_server_url,
+)
 
-SERVER_URL = "http://127.0.0.1:18080"
-SANDBOX_UDS_PATH = ".docker-run/sandbox.sock"
-ADMIN_TOKEN = "pokerguac-docker-admin-token"
+
+@dataclass(frozen=True)
+class LiveDockerTarget:
+    """Host-side endpoints of the running poker-server + agent-sandbox Docker stack."""
+
+    server_url: str
+    sandbox_uds_path: str
+    admin_token: str
+
+
+@pytest.fixture(scope="module")
+def live_docker() -> LiveDockerTarget:
+    """Resolve live Docker endpoints at test time; skip when the stack or admin token is unavailable."""
+    server_url = resolve_server_url()
+    sandbox_uds_path = str(resolve_sandbox_uds_path())
+    try:
+        with httpx.Client(
+            transport=httpx.HTTPTransport(uds=sandbox_uds_path),
+            base_url="http://sandbox",
+            timeout=5.0,
+        ) as sbx_client:
+            sbx_client.get("/health").raise_for_status()
+    except (httpx.HTTPError, OSError) as exc:
+        pytest.skip(f"agent-sandbox UDS {sandbox_uds_path} unreachable: {exc}")
+    try:
+        with httpx.Client(base_url=server_url, timeout=5.0) as srv_client:
+            srv_client.get("/api/health").raise_for_status()
+    except (httpx.HTTPError, OSError) as exc:
+        pytest.skip(f"poker-server {server_url} not running: {exc}")
+    try:
+        admin_token = resolve_admin_token()
+    except RuntimeError as exc:
+        pytest.skip(f"No admin token available: {exc}")
+    return LiveDockerTarget(
+        server_url=server_url,
+        sandbox_uds_path=sandbox_uds_path,
+        admin_token=admin_token,
+    )
 
 
 def _click_control(env: PokerGuacVisualEnv, control_id: str) -> tuple[VisualObservation, float, bool, bool, dict[str, Any]]:
@@ -37,17 +79,17 @@ def _click_control(env: PokerGuacVisualEnv, control_id: str) -> tuple[VisualObse
     )
 
 
-def _fetch_session_ground_truth(session_id: str) -> dict[str, Any]:
-    with httpx.Client(base_url=SERVER_URL, timeout=10.0) as client:
+def _fetch_session_ground_truth(live_docker: LiveDockerTarget, session_id: str) -> dict[str, Any]:
+    with httpx.Client(base_url=live_docker.server_url, timeout=10.0) as client:
         resp = client.get(
             f"/api/admin/sessions/{session_id}/ground_truth",
-            headers={"X-Admin-Token": ADMIN_TOKEN},
+            headers={"X-Admin-Token": live_docker.admin_token},
         )
         resp.raise_for_status()
         return dict(resp.json())
 
 
-def test_sandbox_airgap_anticheat_and_frame_contract() -> None:
+def test_sandbox_airgap_anticheat_and_frame_contract(live_docker: LiveDockerTarget) -> None:
     """Test 1: Verify Docker air-gap, 512MB /dev/shm, zero token/checkpoint leakage, and 1280x800 uint8 RGB frames."""
     for symbol in (
         "DEFAULT_VIEWPORT",
@@ -60,7 +102,7 @@ def test_sandbox_airgap_anticheat_and_frame_contract() -> None:
         assert hasattr(visual_pkg, symbol), f"Missing visual export: {symbol}"
 
     with httpx.Client(
-        transport=httpx.HTTPTransport(uds=SANDBOX_UDS_PATH),
+        transport=httpx.HTTPTransport(uds=live_docker.sandbox_uds_path),
         base_url="http://sandbox",
         timeout=10.0,
     ) as sbx_client:
@@ -72,9 +114,9 @@ def test_sandbox_airgap_anticheat_and_frame_contract() -> None:
     assert 480.0 <= shm_mb <= 544.0, f"Expected ~512MB /dev/shm in agent-sandbox, got {shm_mb}MB"
 
     with PokerGuacVisualEnv(
-        server_url=SERVER_URL,
-        sandbox_uds_path=SANDBOX_UDS_PATH,
-        admin_token=ADMIN_TOKEN,
+        server_url=live_docker.server_url,
+        sandbox_uds_path=live_docker.sandbox_uds_path,
+        admin_token=live_docker.admin_token,
     ) as env:
         assert isinstance(env, VisualPokerEnvProtocol)
         assert env.viewport == DEFAULT_VIEWPORT == (1280, 800)
@@ -114,12 +156,12 @@ def test_sandbox_airgap_anticheat_and_frame_contract() -> None:
                 env.step(bad_action)
 
 
-def test_single_table_gui_primitives_determinism_and_zero_sum() -> None:
+def test_single_table_gui_primitives_determinism_and_zero_sum(live_docker: LiveDockerTarget) -> None:
     """Test 2: Verify protocol conformance, deterministic seed=42 reset, CLICK/DRAG/KEY+TYPE_TEXT+Enter, and zero-sum reward_bb."""
     with PokerGuacVisualEnv(
-        server_url=SERVER_URL,
-        sandbox_uds_path=SANDBOX_UDS_PATH,
-        admin_token=ADMIN_TOKEN,
+        server_url=live_docker.server_url,
+        sandbox_uds_path=live_docker.sandbox_uds_path,
+        admin_token=live_docker.admin_token,
         game_format="single_table",
         num_players=6,
         human_seat=0,
@@ -182,7 +224,7 @@ def test_single_table_gui_primitives_determinism_and_zero_sum() -> None:
 
         assert terminated is True and truncated is False
         assert env.session_id is not None
-        gt_a = _fetch_session_ground_truth(env.session_id)
+        gt_a = _fetch_session_ground_truth(live_docker, env.session_id)
         assert reward == pytest.approx(float(gt_a["rewards_bb"]["0"]))
         assert info["reward_bb"] == pytest.approx(reward)
         assert sum(float(v) for v in gt_a["rewards_bb"].values()) == pytest.approx(0.0, abs=1e-9)
@@ -207,7 +249,7 @@ def test_single_table_gui_primitives_determinism_and_zero_sum() -> None:
 
         assert terminated is True and truncated is False
         assert env.session_id is not None
-        gt_b = _fetch_session_ground_truth(env.session_id)
+        gt_b = _fetch_session_ground_truth(live_docker, env.session_id)
         assert reward == pytest.approx(float(gt_b["rewards_bb"]["0"]))
         assert sum(float(v) for v in gt_b["rewards_bb"].values()) == pytest.approx(0.0, abs=1e-9)
 
@@ -224,17 +266,17 @@ def test_single_table_gui_primitives_determinism_and_zero_sum() -> None:
             obs, reward, terminated, truncated, info = _click_control(env, nxt)
 
         assert terminated is True and truncated is False
-        gt_c = _fetch_session_ground_truth(reused_sid)
+        gt_c = _fetch_session_ground_truth(live_docker, reused_sid)
         assert reward == pytest.approx(float(gt_c["rewards_bb"]["0"]))
         assert sum(float(v) for v in gt_c["rewards_bb"].values()) == pytest.approx(0.0, abs=1e-9)
 
 
-def test_multi_table_18_player_tournament_layout_navigation_pomdp_and_round() -> None:
+def test_multi_table_18_player_tournament_layout_navigation_pomdp_and_round(live_docker: LiveDockerTarget) -> None:
     """Test 3: Verify 18-player 9-Max BBA 1280x800 layout bounds, pixel & q/r table cycling, POMDP masking, and round completion."""
     with PokerGuacVisualEnv(
-        server_url=SERVER_URL,
-        sandbox_uds_path=SANDBOX_UDS_PATH,
-        admin_token=ADMIN_TOKEN,
+        server_url=live_docker.server_url,
+        sandbox_uds_path=live_docker.sandbox_uds_path,
+        admin_token=live_docker.admin_token,
         game_format="tournament",
         num_players=18,
         max_seats=9,
@@ -348,12 +390,12 @@ def test_multi_table_18_player_tournament_layout_navigation_pomdp_and_round() ->
         assert reward == pytest.approx(float(info["reward_bb"]))
 
 
-def test_shot_clock_truncation_and_full_tournament_reward_modes() -> None:
+def test_shot_clock_truncation_and_full_tournament_reward_modes(live_docker: LiveDockerTarget) -> None:
     """Verify shot_clock_remaining_ms observation, max_visual_steps truncation, and full_tournament terminal ROI reward."""
     with PokerGuacVisualEnv(
-        server_url=SERVER_URL,
-        sandbox_uds_path=SANDBOX_UDS_PATH,
-        admin_token=ADMIN_TOKEN,
+        server_url=live_docker.server_url,
+        sandbox_uds_path=live_docker.sandbox_uds_path,
+        admin_token=live_docker.admin_token,
         game_format="single_table",
         num_players=2,
         shot_clock_sec=20.0,
@@ -372,9 +414,9 @@ def test_shot_clock_truncation_and_full_tournament_reward_modes() -> None:
         assert r2 == 0.0 and term2 is False and trunc2 is True
 
     with PokerGuacVisualEnv(
-        server_url=SERVER_URL,
-        sandbox_uds_path=SANDBOX_UDS_PATH,
-        admin_token=ADMIN_TOKEN,
+        server_url=live_docker.server_url,
+        sandbox_uds_path=live_docker.sandbox_uds_path,
+        admin_token=live_docker.admin_token,
         game_format="tournament",
         num_players=2,
         starting_stack=300,
@@ -404,3 +446,36 @@ def test_shot_clock_truncation_and_full_tournament_reward_modes() -> None:
         assert info["finish_place"] in (1, 2)
         assert reward == pytest.approx(float(info["net_profit"]) / 100.0)
 
+
+def test_visual_env_works_from_arbitrary_cwd(
+    live_docker: LiveDockerTarget, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PokerGuacVisualEnv resolves REPO_ROOT-anchored paths/tokens even when CWD is outside the repo."""
+    monkeypatch.chdir(tmp_path)
+    # Zero explicit args: resolvers must find the REPO_ROOT-anchored UDS socket and
+    # logs/.admin_token file regardless of the process CWD.
+    with PokerGuacVisualEnv() as env:
+        assert env.sandbox_uds_path.is_absolute()
+        obs = env.reset(seed=7)
+        assert obs.rgb_pixels.shape == (800, 1280, 3)
+
+
+
+def test_resolve_sandbox_uds_path_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline: explicit arg -> POKERGUAC_SANDBOX_UDS -> POKERGUAC_HOST_SANDBOX_RUN_DIR -> REPO_ROOT/.docker-run."""
+    from pokerguac import REPO_ROOT
+
+    monkeypatch.delenv("POKERGUAC_SANDBOX_UDS", raising=False)
+    monkeypatch.delenv("POKERGUAC_HOST_SANDBOX_RUN_DIR", raising=False)
+    assert resolve_sandbox_uds_path() == REPO_ROOT / ".docker-run" / "sandbox.sock"
+
+    run_dir = tmp_path / "custom-run"
+    monkeypatch.setenv("POKERGUAC_HOST_SANDBOX_RUN_DIR", str(run_dir))
+    assert resolve_sandbox_uds_path() == run_dir / "sandbox.sock"
+
+    explicit_env_sock = tmp_path / "env.sock"
+    monkeypatch.setenv("POKERGUAC_SANDBOX_UDS", str(explicit_env_sock))
+    assert resolve_sandbox_uds_path() == explicit_env_sock
+
+    explicit_arg_sock = tmp_path / "arg.sock"
+    assert resolve_sandbox_uds_path(explicit_arg_sock) == explicit_arg_sock

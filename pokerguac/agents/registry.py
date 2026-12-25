@@ -20,6 +20,16 @@ DEFAULT_COMET_PROJECT: str = "poker"
 DEFAULT_COMET_ARTIFACT: str = "pokerguac-universal-ppo"
 
 
+def _redact_secret(text: str, secret: str) -> str:
+    """Replace every occurrence of ``secret`` in ``text`` with ``[REDACTED]`` when long enough.
+
+    Secrets shorter than 4 characters are not redacted to avoid mangling unrelated text.
+    """
+    if secret and len(secret) >= 4 and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
 def _asset_matches_name(file_name: str, target_name: str) -> bool:
     """Return True when an experiment or artifact asset filename matches ``target_name``."""
     if not file_name:
@@ -80,7 +90,10 @@ class CheckpointRegistry:
             api = comet_ml.API(api_key=api_key)
             workspace = self.comet_workspace or api.get_default_workspace()
         except Exception as exc:
-            logger.warning("Failed to initialize Comet API client: %s", exc)
+            logger.warning(
+                "Failed to initialize Comet API client: %s",
+                _redact_secret(str(exc), api_key),
+            )
             return None
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -106,7 +119,7 @@ class CheckpointRegistry:
                     "Comet artifact %r lookup did not resolve %r: %s",
                     self.comet_artifact,
                     name,
-                    exc,
+                    _redact_secret(str(exc), api_key),
                 )
 
         # 2. Scan latest experiments in project (e.g. 'poker') for matching asset.
@@ -118,7 +131,7 @@ class CheckpointRegistry:
             logger.warning(
                 "Comet project %r experiment lookup failed: %s",
                 self.comet_project,
-                exc,
+                _redact_secret(str(exc), api_key),
             )
             return None
 
@@ -126,7 +139,10 @@ class CheckpointRegistry:
             try:
                 assets = exp.get_asset_list() or []
             except Exception as exc:
-                logger.debug("Skipping Comet experiment asset listing error: %s", exc)
+                logger.debug(
+                    "Skipping Comet experiment asset listing error: %s",
+                    _redact_secret(str(exc), api_key),
+                )
                 continue
 
             matching = [
@@ -161,7 +177,11 @@ class CheckpointRegistry:
                     tmp_path.replace(target_path)
                     return target_path
             except Exception as exc:
-                logger.warning("Failed downloading Comet asset %s: %s", asset_id, exc)
+                logger.warning(
+                    "Failed downloading Comet asset %s: %s",
+                    asset_id,
+                    _redact_secret(str(exc), api_key),
+                )
             finally:
                 if tmp_path.exists():
                     tmp_path.unlink(missing_ok=True)
@@ -244,6 +264,7 @@ def upload_checkpoint_to_comet(
         return False
 
     logged_any = False
+    api_key = os.environ.get("COMET_API_KEY", "").strip()
 
     if hasattr(experiment, "log_model"):
         try:
@@ -255,7 +276,11 @@ def upload_checkpoint_to_comet(
             )
             logged_any = True
         except Exception as exc:
-            logger.warning("Comet experiment.log_model failed for %s: %s", ckpt, exc)
+            logger.warning(
+                "Comet experiment.log_model failed for %s: %s",
+                ckpt,
+                _redact_secret(str(exc), api_key),
+            )
 
     if hasattr(experiment, "log_artifact"):
         try:
@@ -270,7 +295,7 @@ def upload_checkpoint_to_comet(
                 "Comet experiment.log_artifact failed for %s (%s): %s",
                 ckpt,
                 artifact_name,
-                exc,
+                _redact_secret(str(exc), api_key),
             )
 
     return logged_any

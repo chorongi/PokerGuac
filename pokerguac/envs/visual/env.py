@@ -16,6 +16,7 @@ import httpx
 import numpy as np
 from PIL import Image
 
+from pokerguac import REPO_ROOT
 from pokerguac.envs.visual.protocol import (
     DEFAULT_VIEWPORT,
     VisualAction,
@@ -89,15 +90,94 @@ def _extract_shot_clock_ms(client_state: Mapping[str, Any]) -> int | None:
     return int(raw) if isinstance(raw, (Integral, np.integer)) and not isinstance(raw, bool) else None
 
 
+def resolve_server_url(server_url: str | None = None) -> str:
+    """Resolve the host-side poker-server base URL at call time (never frozen at import).
+
+    Precedence: explicit ``server_url`` arg -> ``POKERGUAC_SERVER_URL`` env var ->
+    ``http://127.0.0.1:<POKERGUAC_SERVER_PORT or 18080>``.
+    """
+    if server_url:
+        return server_url
+    env_url = os.environ.get("POKERGUAC_SERVER_URL", "").strip()
+    if env_url:
+        return env_url
+    port = os.environ.get("POKERGUAC_SERVER_PORT", "18080")
+    return f"http://127.0.0.1:{port}"
+
+
+def resolve_sandbox_browser_url(url: str | None = None) -> str:
+    """Resolve the sandbox-container-visible poker-server base URL at call time.
+
+    Precedence: explicit ``url`` arg -> ``POKERGUAC_SANDBOX_BROWSER_URL`` env var ->
+    ``http://poker-server:8000`` (the docker-compose service DNS name).
+    """
+    if url:
+        return url
+    env_url = os.environ.get("POKERGUAC_SANDBOX_BROWSER_URL", "").strip()
+    return env_url if env_url else "http://poker-server:8000"
+
+
+def resolve_sandbox_uds_path(uds_path: str | Path | None = None) -> Path:
+    """Resolve the host-side sandbox UDS socket path at call time, anchored to ``REPO_ROOT``.
+
+    Precedence: explicit ``uds_path`` arg -> ``POKERGUAC_SANDBOX_UDS`` env var ->
+    ``POKERGUAC_HOST_SANDBOX_RUN_DIR / 'sandbox.sock'`` (the docker-compose bind-mount source)
+    -> ``REPO_ROOT / '.docker-run' / 'sandbox.sock'``.
+    """
+    if uds_path:
+        return Path(uds_path)
+    env_path = os.environ.get("POKERGUAC_SANDBOX_UDS", "").strip()
+    if env_path:
+        return Path(env_path)
+    host_run_dir = os.environ.get("POKERGUAC_HOST_SANDBOX_RUN_DIR", "").strip()
+    if host_run_dir:
+        return Path(host_run_dir) / "sandbox.sock"
+    return REPO_ROOT / ".docker-run" / "sandbox.sock"
+
+
+def resolve_admin_token(admin_token: str | None = None) -> str:
+    """Resolve the admin token at call time with zero static fallback secret.
+
+    Precedence: explicit non-empty ``admin_token`` arg -> non-empty ``POKERGUAC_ADMIN_TOKEN``
+    env var -> the token file written by ``poker-server`` on startup (``POKERGUAC_ADMIN_TOKEN_FILE``
+    or ``<POKERGUAC_HOST_LOG_DIR|POKERGUAC_LOG_DIR|REPO_ROOT/logs>/.admin_token``) -> raise.
+    """
+    if admin_token and str(admin_token).strip():
+        return str(admin_token).strip()
+    env_token = os.environ.get("POKERGUAC_ADMIN_TOKEN", "").strip()
+    if env_token:
+        return env_token
+
+    token_file = os.environ.get("POKERGUAC_ADMIN_TOKEN_FILE", "").strip()
+    if token_file:
+        token_path = Path(token_file)
+    else:
+        host_log_dir = (
+            os.environ.get("POKERGUAC_HOST_LOG_DIR", "").strip()
+            or os.environ.get("POKERGUAC_LOG_DIR", "").strip()
+        )
+        log_dir = Path(host_log_dir) if host_log_dir else (REPO_ROOT / "logs")
+        token_path = log_dir / ".admin_token"
+
+    if token_path.is_file():
+        file_token = token_path.read_text(encoding="utf-8").strip()
+        if file_token:
+            return file_token
+
+    raise RuntimeError(
+        "No admin token provided; set POKERGUAC_ADMIN_TOKEN or start poker-server so logs/.admin_token is generated."
+    )
+
+
 class PokerGuacVisualEnv:
     """Air-gapped 1280x800 Playwright/Xvfb GUI poker environment (Single-Table & Tournament)."""
 
     def __init__(
         self,
-        server_url: str = "http://127.0.0.1:18080",
-        sandbox_browser_base_url: str = "http://poker-server:8000",
-        sandbox_uds_path: str | Path = ".docker-run/sandbox.sock",
-        admin_token: str = os.environ.get("POKERGUAC_ADMIN_TOKEN", "pokerguac-docker-admin-token"),
+        server_url: str | None = None,
+        sandbox_browser_base_url: str | None = None,
+        sandbox_uds_path: str | Path | None = None,
+        admin_token: str | None = None,
         game_format: Literal["single_table", "tournament"] = "single_table",
         num_players: int | None = None,
         max_seats: int = 9,
@@ -150,11 +230,11 @@ class PokerGuacVisualEnv:
                 raise ValueError(f"shot_clock_sec must be finite and >= 0, got {shot_clock_sec!r}")
             resolved_clock = float(shot_clock_sec) if float(shot_clock_sec) > 0.0 else None
 
-        self.server_url: str = server_url.rstrip("/")
-        self.sandbox_browser_base_url: str = sandbox_browser_base_url.rstrip("/")
-        self.sandbox_uds_path: Path = Path(sandbox_uds_path)
+        self.server_url: str = resolve_server_url(server_url).rstrip("/")
+        self.sandbox_browser_base_url: str = resolve_sandbox_browser_url(sandbox_browser_base_url).rstrip("/")
+        self.sandbox_uds_path: Path = resolve_sandbox_uds_path(sandbox_uds_path)
         self.sandbox_http_url: str | None = sandbox_http_url.rstrip("/") if sandbox_http_url else None
-        self._admin_token: str = str(admin_token).strip()
+        self._admin_token: str = resolve_admin_token(admin_token)
         self.game_format: Literal["single_table", "tournament"] = game_format
         self.num_players: int = resolved_players
         self.max_seats: int = max_seats_i
@@ -463,4 +543,10 @@ class PokerGuacVisualEnv:
         self.close()
 
 
-__all__ = ["PokerGuacVisualEnv"]
+__all__ = [
+    "PokerGuacVisualEnv",
+    "resolve_server_url",
+    "resolve_sandbox_browser_url",
+    "resolve_sandbox_uds_path",
+    "resolve_admin_token",
+]

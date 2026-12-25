@@ -5,17 +5,13 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import json
-import os
 from pathlib import Path
 import sys
 from typing import Any
 
 from pokerguac.envs.visual.adapters import VisualComputerUseAgent, build_visual_agent
 from pokerguac.envs.visual.benchmark import (
-    DEFAULT_ADMIN_TOKEN,
     DEFAULT_OPPONENTS,
-    DEFAULT_SANDBOX_UDS,
-    DEFAULT_SERVER_URL,
     evaluate_visual_single_table,
     evaluate_visual_tournament,
 )
@@ -61,9 +57,18 @@ def _build_parser(prog: str = "pokerguac-visual-eval") -> argparse.ArgumentParse
     p.add_argument("--shot-clock-sec", type=float, default=None)
     p.add_argument("--max-visual-steps", type=int, default=None)
     p.add_argument("--seed", type=int, default=10_000)
-    p.add_argument("--server-url", type=str, default=DEFAULT_SERVER_URL)
-    p.add_argument("--sandbox-uds", type=str, default=DEFAULT_SANDBOX_UDS)
-    p.add_argument("--admin-token", type=str, default=DEFAULT_ADMIN_TOKEN)
+    p.add_argument(
+        "--server-url", type=str, default=None,
+        help="Poker-server base URL (default: POKERGUAC_SERVER_URL or http://127.0.0.1:<POKERGUAC_SERVER_PORT>).",
+    )
+    p.add_argument(
+        "--sandbox-uds", type=str, default=None,
+        help="Sandbox UDS socket path (default: POKERGUAC_SANDBOX_UDS or REPO_ROOT/.docker-run/sandbox.sock).",
+    )
+    p.add_argument(
+        "--admin-token", type=str, default=None,
+        help="Admin token (default: POKERGUAC_ADMIN_TOKEN env var or logs/.admin_token file).",
+    )
     p.add_argument("--output-json", type=str, default=None, help="Optional path to write JSON report.")
     return p
 
@@ -106,7 +111,7 @@ def visual_eval_main(argv: Sequence[str] | None = None) -> int:
                 confirm_allin_modal=bool(args.confirm_allin_modal),
                 server_url=args.server_url,
                 sandbox_uds_path=args.sandbox_uds,
-                admin_token=args.admin_token or os.environ.get("POKERGUAC_ADMIN_TOKEN", DEFAULT_ADMIN_TOKEN),
+                admin_token=args.admin_token,
             )
         else:
             num_players = 18 if args.players is None else int(args.players)
@@ -130,7 +135,7 @@ def visual_eval_main(argv: Sequence[str] | None = None) -> int:
                 confirm_allin_modal=bool(args.confirm_allin_modal),
                 server_url=args.server_url,
                 sandbox_uds_path=args.sandbox_uds,
-                admin_token=args.admin_token or os.environ.get("POKERGUAC_ADMIN_TOKEN", DEFAULT_ADMIN_TOKEN),
+                admin_token=args.admin_token,
             )
     finally:
         close_fn = getattr(agent, "close", None)

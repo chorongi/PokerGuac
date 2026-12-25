@@ -449,6 +449,60 @@ def test_checkpoint_registry_3tier_resolution_and_comet_helpers(
     assert offline_logger is not None
 
 
+def test_checkpoint_registry_redacts_comet_api_key_from_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """COMET_API_KEY must never leak into logged warnings, even if comet_ml echoes it back."""
+    secret_api_key = "super-secret-comet-key-12345"
+    monkeypatch.setenv("POKERGUAC_CHECKPOINT_DIR", str(tmp_path / "cache_redact"))
+    monkeypatch.setenv("COMET_API_KEY", secret_api_key)
+
+    class _ExplodingCometAPI:
+        def __init__(self, api_key: str | None = None) -> None:
+            raise RuntimeError(f"unauthorized request using api_key={api_key}")
+
+    import comet_ml
+
+    monkeypatch.setattr(comet_ml, "API", _ExplodingCometAPI)
+    reg = CheckpointRegistry()
+
+    with caplog.at_level("WARNING"):
+        result = reg.resolve_checkpoint("universal_ppo.pt", allow_remote=True)
+
+    assert result is None
+    assert secret_api_key not in caplog.text
+    assert "[REDACTED]" in caplog.text
+
+
+def test_upload_checkpoint_to_comet_redacts_comet_api_key_from_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``upload_checkpoint_to_comet`` must scrub COMET_API_KEY from log_model/log_artifact failures."""
+    secret_api_key = "super-secret-upload-key-67890"
+    monkeypatch.setenv("COMET_API_KEY", secret_api_key)
+    src_ckpt = tmp_path / "upload_redact.pt"
+    src_ckpt.write_bytes(b"not-a-real-checkpoint")
+
+    class _ExplodingExperiment:
+        def log_model(self, **kwargs: Any) -> None:
+            raise RuntimeError(f"log_model rejected api_key={secret_api_key}")
+
+        def log_artifact(self, artifact: Any) -> None:
+            raise RuntimeError(f"log_artifact rejected api_key={secret_api_key}")
+
+    with caplog.at_level("WARNING"):
+        result = upload_checkpoint_to_comet(src_ckpt, _ExplodingExperiment())
+
+    assert result is False
+    assert secret_api_key not in caplog.text
+    assert caplog.text.count("[REDACTED]") == 2
+    assert "log_model failed" in caplog.text and "log_artifact failed" in caplog.text
+
+
 def test_checkpoint_registry_logged_artifact_non_path_return(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

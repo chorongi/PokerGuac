@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-import os
 from pathlib import Path
 import time
 from typing import Any
@@ -15,9 +14,6 @@ from pokerguac.envs.visual.adapters import VisualComputerUseAgent
 from pokerguac.envs.visual.env import PokerGuacVisualEnv
 from pokerguac.envs.visual.protocol import VisualAction, VisualActionType, VisualObservation
 
-DEFAULT_SERVER_URL = "http://127.0.0.1:18080"
-DEFAULT_SANDBOX_UDS = ".docker-run/sandbox.sock"
-DEFAULT_ADMIN_TOKEN = os.environ.get("POKERGUAC_ADMIN_TOKEN", "pokerguac-docker-admin-token")
 DEFAULT_OPPONENTS: tuple[str, ...] = ("tag", "lag", "calling_station", "nit", "equity")
 
 
@@ -165,9 +161,9 @@ def evaluate_visual_single_table(
     card_style: str = "two_color",
     hotkeys_enabled: bool = True,
     confirm_allin_modal: bool = False,
-    server_url: str = DEFAULT_SERVER_URL,
-    sandbox_uds_path: str | Path = DEFAULT_SANDBOX_UDS,
-    admin_token: str = DEFAULT_ADMIN_TOKEN,
+    server_url: str | None = None,
+    sandbox_uds_path: str | Path | None = None,
+    admin_token: str | None = None,
 ) -> VisualSingleTableReport:
     """Evaluate a visual computer-use agent on seeded single-table deals (optional N-seat rotation)."""
     if num_deals < 1:
@@ -240,9 +236,9 @@ def evaluate_visual_tournament(
     card_style: str = "two_color",
     hotkeys_enabled: bool = True,
     confirm_allin_modal: bool = False,
-    server_url: str = DEFAULT_SERVER_URL,
-    sandbox_uds_path: str | Path = DEFAULT_SANDBOX_UDS,
-    admin_token: str = DEFAULT_ADMIN_TOKEN,
+    server_url: str | None = None,
+    sandbox_uds_path: str | Path | None = None,
+    admin_token: str | None = None,
 ) -> VisualTournamentReport:
     """Evaluate a visual computer-use agent across seeded 9-Max BBA multi-table tournaments."""
     if num_tournaments < 1:

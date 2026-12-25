@@ -19,6 +19,7 @@ import lightning as L
 import numpy as np
 import torch
 
+from pokerguac import REPO_ROOT
 from pokerguac.agents.base import AgentPolicy
 from pokerguac.agents.cfr_tabular import (
     TabularDCFRSolver,
@@ -485,14 +486,17 @@ def train_main(argv: Sequence[str] | None = None) -> int:
 
     args = _build_train_parser().parse_args(args_list)
 
+    default_ckpt_dir = Path(
+        os.environ.get("POKERGUAC_CHECKPOINT_DIR") or (REPO_ROOT / "checkpoints")
+    )
     if args.output is not None:
         out_path = Path(args.output)
     elif args.algo == "deep_cfr":
-        out_path = Path(f"checkpoints/{DEFAULT_DEEP_CFR_CHECKPOINT_NAME}")
+        out_path = default_ckpt_dir / DEFAULT_DEEP_CFR_CHECKPOINT_NAME
     elif args.algo == "tabular_cfr":
-        out_path = Path("checkpoints/tabular_cfr_leduc.npz")
+        out_path = default_ckpt_dir / "tabular_cfr_leduc.npz"
     else:
-        out_path = Path(f"checkpoints/{DEFAULT_CHECKPOINT_NAME}")
+        out_path = default_ckpt_dir / DEFAULT_CHECKPOINT_NAME
 
     if args.algo == "deep_cfr":
         return _train_deep_cfr(args, out_path)

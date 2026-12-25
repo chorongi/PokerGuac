@@ -3,6 +3,10 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.server
+    # Run as the host UID/GID (default 1000:1000; override via POKERGUAC_UID/POKERGUAC_GID) so the
+    # 0600 admin-token file written to the bind-mounted log dir is readable by the host test runner
+    # while remaining fully root-inaccessible to any other non-matching host user.
+    user: "${POKERGUAC_UID:-1000}:${POKERGUAC_GID:-1000}"
     networks:
       - host_control_net
       - sandbox_net
@@ -11,12 +15,13 @@ services:
     environment:
       POKERGUAC_HOST: "0.0.0.0"
       POKERGUAC_PORT: "8000"
-      POKERGUAC_ADMIN_TOKEN: "${POKERGUAC_ADMIN_TOKEN:-pokerguac-docker-admin-token}"
+      POKERGUAC_ADMIN_TOKEN: "${POKERGUAC_ADMIN_TOKEN:-}"
+      POKERGUAC_ADMIN_TOKEN_FILE: "/app/logs/.admin_token"
       POKERGUAC_CHECKPOINT_DIR: "/app/checkpoints"
       POKERGUAC_LOG_DIR: "/app/logs"
     volumes:
-      - ./checkpoints:/app/checkpoints:ro
-      - ./logs:/app/logs
+      - ${POKERGUAC_HOST_CHECKPOINT_DIR:-./checkpoints}:/app/checkpoints:ro
+      - ${POKERGUAC_HOST_LOG_DIR:-./logs}:/app/logs
     healthcheck:
       test:
         [
@@ -41,7 +46,7 @@ services:
     networks:
       - sandbox_net
     volumes:
-      - ./.docker-run:/run/pokerguac
+      - ${POKERGUAC_HOST_SANDBOX_RUN_DIR:-./.docker-run}:/run/pokerguac
     healthcheck:
       test:
         [

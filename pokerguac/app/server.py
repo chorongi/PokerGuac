@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import Sequence
+import os
 from pathlib import Path
 import secrets
 from typing import Any, Literal
@@ -16,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import uvicorn
 
 from pokerguac import CARD_DECK_DIR, __version__
-from pokerguac.app.config import AppConfig
+from pokerguac.app.config import AppConfig, write_admin_token_file
 from pokerguac.app.session import (
     DeckStyle,
     PokerSession,
@@ -1209,6 +1210,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         default_shot_clock_sec=args.shot_clock_sec,
     )
     app = create_app(runtime_cfg)
+    token_file_path = Path(
+        os.environ.get("POKERGUAC_ADMIN_TOKEN_FILE") or (runtime_cfg.log_dir / ".admin_token")
+    )
+    write_admin_token_file(runtime_cfg.admin_token, token_file_path)
     uvicorn.run(app, host=runtime_cfg.host, port=runtime_cfg.port)
 
 

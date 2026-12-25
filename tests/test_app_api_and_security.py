@@ -19,6 +19,7 @@ from pokerguac.app import (
     create_app,
     list_available_bots,
 )
+from pokerguac.app.config import write_admin_token_file
 from pokerguac.app.server import STATIC_DIR
 from pokerguac.core.cards import card_from_str, card_to_pretty, cards_from_str
 from pokerguac.core.state import PokerAction, RawAction
@@ -1600,3 +1601,78 @@ def test_freezeout_hero_busts_3p_auto_runs_bots_to_winner_and_hand_history_expor
     assert sum(s["stack"] for s in fresh_occ) + fresh["total_pot"] == 30_000
 
 
+
+def test_write_admin_token_file_creates_strict_0o600_file(tmp_path: Path) -> None:
+    """``write_admin_token_file`` writes the token atomically with owner-only permissions."""
+    token_path = tmp_path / "nested" / ".admin_token"
+    write_admin_token_file("super-secret-admin-token", token_path)
+
+    assert token_path.is_file()
+    assert token_path.read_text() == "super-secret-admin-token"
+    mode = token_path.stat().st_mode & 0o777
+    assert mode == 0o600
+
+
+def test_write_admin_token_file_atomically_replaces_and_tightens_existing_file(
+    tmp_path: Path,
+) -> None:
+    """Re-writing over a loose-permission token file yields 0o600 and leaves no temp files."""
+    token_path = tmp_path / ".admin_token"
+    token_path.write_text("old-token")
+    token_path.chmod(0o644)
+
+    write_admin_token_file("new-token", token_path)
+
+    assert token_path.read_text() == "new-token"
+    assert (token_path.stat().st_mode & 0o777) == 0o600
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".admin_token"]
+
+
+def test_create_app_never_writes_admin_token_file_even_with_env_var_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-process ``create_app()`` (e.g. ``TestClient`` under pytest) must never write an admin
+    token file, even when ``POKERGUAC_ADMIN_TOKEN_FILE`` is exported in the host shell, so unit
+    tests cannot clobber a running Docker server's ``logs/.admin_token``."""
+    live_token_file = tmp_path / "live_server" / ".admin_token"
+    live_token_file.parent.mkdir(parents=True)
+    live_token_file.write_text("live-server-token")
+    monkeypatch.setenv("POKERGUAC_ADMIN_TOKEN_FILE", str(live_token_file))
+
+    cfg = AppConfig(log_dir=tmp_path / "logs", admin_token="in-process-admin")
+    create_app(cfg)
+
+    assert live_token_file.read_text() == "live-server-token"
+    assert not (tmp_path / "logs" / ".admin_token").exists()
+
+
+def test_server_main_persists_admin_token_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``pokerguac-app`` ``main()`` writes the admin token (0o600) to ``POKERGUAC_ADMIN_TOKEN_FILE``
+    or, when unset, to ``<log_dir>/.admin_token`` before starting Uvicorn."""
+    import pokerguac.app.server as server_mod
+
+    uvicorn_calls: list[dict[str, Any]] = []
+
+    def _fake_uvicorn_run(app: Any, **kwargs: Any) -> None:
+        uvicorn_calls.append(kwargs)
+
+    monkeypatch.setattr(server_mod.uvicorn, "run", _fake_uvicorn_run)
+    monkeypatch.setenv("POKERGUAC_ADMIN_TOKEN", "cli-admin-token")
+
+    explicit_file = tmp_path / "explicit" / "token.txt"
+    monkeypatch.setenv("POKERGUAC_ADMIN_TOKEN_FILE", str(explicit_file))
+    server_mod.main(["--log-dir", str(tmp_path / "logs_a"), "--port", "0"])
+    assert explicit_file.read_text() == "cli-admin-token"
+    assert (explicit_file.stat().st_mode & 0o777) == 0o600
+    assert not (tmp_path / "logs_a" / ".admin_token").exists()
+
+    monkeypatch.delenv("POKERGUAC_ADMIN_TOKEN_FILE")
+    server_mod.main(["--log-dir", str(tmp_path / "logs_b"), "--port", "0"])
+    default_file = tmp_path / "logs_b" / ".admin_token"
+    assert default_file.read_text() == "cli-admin-token"
+    assert (default_file.stat().st_mode & 0o777) == 0o600
+    assert len(uvicorn_calls) == 2

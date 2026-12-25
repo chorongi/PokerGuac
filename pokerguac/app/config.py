@@ -46,7 +46,35 @@ def _env_log_dir(environ: Mapping[str, str] | None = None) -> Path:
 def _env_admin_token(environ: Mapping[str, str] | None = None) -> str:
     env = os.environ if environ is None else environ
     raw = env.get("POKERGUAC_ADMIN_TOKEN", "").strip()
-    return raw if raw else secrets.token_urlsafe(24)
+    return raw if raw else secrets.token_urlsafe(32)
+
+
+def write_admin_token_file(token: str, path: Path) -> None:
+    """Atomically write ``token`` to ``path`` with strict ``0o600`` owner-only permissions.
+
+    Creates parent directories as needed. The token is written to a sibling temp file whose
+    mode is forced to ``0o600`` via ``fchmod`` *before* any bytes are written (so neither the
+    umask nor a pre-existing file can expose it), then fsynced and ``os.replace``-d onto
+    ``path`` so readers only ever observe the old or the complete new token.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            data = token.encode("utf-8")
+            written = 0
+            while written < len(data):
+                written += os.write(fd, data[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(str(tmp_path), str(path))
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _env_default_shot_clock_sec(environ: Mapping[str, str] | None = None) -> int:
@@ -80,7 +108,7 @@ class AppConfig:
         self.log_dir = Path(self.log_dir)
 
         token_str = str(self.admin_token).strip() if self.admin_token is not None else ""
-        self.admin_token = token_str if token_str else secrets.token_urlsafe(24)
+        self.admin_token = token_str if token_str else secrets.token_urlsafe(32)
 
         if isinstance(self.default_shot_clock_sec, bool):
             raise ValueError("default_shot_clock_sec must be an integer")
@@ -110,4 +138,5 @@ __all__ = [
     "DEFAULT_LOG_DIR",
     "DEFAULT_SHOT_CLOCK_SEC",
     "AppConfig",
+    "write_admin_token_file",
 ]
