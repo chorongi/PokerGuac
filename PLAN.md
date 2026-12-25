@@ -263,7 +263,7 @@ Every phase is gated on automated invariants:
 - [x] Implement `TournamentManager` orchestrating $M$ `PokerEngine` tables: shuffled initial seat draw, escalating `BlindSchedule` (`sb, bb, ante`), automatic $\pm 1$ `TableBalancer` & table breaking down to Final Table, elimination standings & `PrizePool`.
 - [x] Add multi-table Tournament lobby/view in the Web App supporting mixed **Humans + Bots** (with seamless table/seat transfer when a human's table rebalances).
 
-### Phase 6 (Future Multimodal Extension): OSWorld / Computer-Use Benchmark (`pokerguac/envs/visual/`)
-- [ ] Implement `PokerGuacVisualEnv` driving the Phase 4 Web App via Playwright / Dockerized Xvfb (`1280x800` RGB screenshots $\rightarrow$ Anthropic `computer` / OSWorld mouse & keyboard primitives).
-- [ ] Add `docker-compose.yml` (`internal: true` offline network isolating `poker-server` from `agent-sandbox`, configured with explicit `shm_size: '2gb'`).
-- [ ] Run paired Symbolic-API vs. Visual-GUI duplicate-deal evaluations to quantify the Visual-Motor Grounding Gap.
+### Phase 6 (`phase-6-visual`): OSWorld / Computer-Use Benchmark (`pokerguac/envs/visual/`)
+- [x] Implement `PokerGuacVisualEnv` driving the Phase 4/5 Web App via Playwright / Dockerized Xvfb (`1280x800` RGB screenshots $\rightarrow$ OSWorld / Anthropic mouse & keyboard primitives across single-table and multi-table 9-Max BBA tournaments).
+- [x] Add `docker-compose.yml` (`internal: true` offline network isolating `poker-server` from `agent-sandbox`, configured with explicit `shm_size: '512mb'` and `.docker-run/sandbox.sock` UDS control).
+- [x] Implement 3 CUA/VLM adapters (`AnthropicComputerUseAdapter`, `OpenAIResponsesComputerUseAdapter` defaulting to `gpt-6.1-terra`, and `OpenRouterVLMAdapter` with `pixel`/`norm1000` coords), deterministic `ScriptedGUIBaseline`, and the standalone Visual Computer-Use Benchmark runner + `pokerguac-visual-eval` CLI (`evaluate_visual_single_table` & `evaluate_visual_tournament`).

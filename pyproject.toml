@@ -19,6 +19,8 @@ dependencies = [
     "comet_ml>=3.40",
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
+    "httpx>=0.27",
+    "pillow>=9.3",
     "tqdm>=4.66",
 ]
 
@@ -32,6 +34,7 @@ dev = [
 pokerguac-train = "pokerguac.agents.cli:train_main"
 pokerguac-eval = "pokerguac.agents.cli:eval_main"
 pokerguac-app = "pokerguac.app.server:main"
+pokerguac-visual-eval = "pokerguac.envs.visual.cli:visual_eval_main"
 
 [tool.setuptools.packages.find]
 where = ["."]

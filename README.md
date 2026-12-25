@@ -56,6 +56,9 @@ conda activate poker && pip install -e '.[dev]'
   # Freezeout bots (disable re-buys): add --no-bot-rebuys
   ```
 
+- **Run Standalone Visual Computer-Use Benchmarks (`pokerguac-visual-eval`):**
+  See [Phase 6: Visual Computer-Use Benchmark](#phase-6-visual-computer-use-benchmark) below for Docker Compose setup and CLI examples across `openai` (`gpt-6.1-terra`), `anthropic`, `openrouter`, and `scripted` baselines.
+
 - **Run the Test Suite (`pytest`):**
   ```bash
   pytest -v
@@ -248,3 +251,42 @@ The FastAPI server (`pokerguac.app.server`) is strictly **server-authoritative**
    - **Multi-Table Orchestration:** `12–72` entrants across `9-Max` tables (`POST /api/tournaments`, `/ws/tournaments/{id}`) with escalating Big-Blind Ante (`BBA`) schedules, automatic $\pm 1$ table balancing & table breaking down to the Final Table, live standings, and exact integer TDA Rule 57B payouts.
    - **Re-buys & Post-Bust Continuation:** Supports configurable re-buy cutoffs (`rebuy_max_level`), per-player re-buy caps (`max_rebuys_per_player`), optional `human_unlimited_rebuys`, and interactive post-bust choice to spectate remaining bot tables (`POST /next_round`) or fast-forward (`POST /simulate_to_finish`).
    - **Cross-Table Peeking & Zero-Seed POMDP Security:** Players can inspect other live or finished tables via `POST /view_table` with strict POMDP card masking (all unrevealed/folded/mucked cards hidden; `legal_actions` disabled while peeking; `reveal_all_cards` forbidden outside `tournament_spectator` mode). Client requests cannot supply or read RNG seeds (`seed` rejected with `422`), and per-tournament telemetry logs cleanly to `$POKERGUAC_LOG_DIR/tournaments/<tournament_id>.jsonl` with zero seed fields.
+
+## Phase 6: Visual Computer-Use Benchmark
+
+PokerGuac includes an isolated **1280×800 Computer-Use Agent (CUA) & VLM Benchmark** (`pokerguac.envs.visual`) that evaluates multimodal models strictly through rendered RGB screenshots and OSWorld/Anthropic mouse & keyboard primitives against identical seeded single-table deals and multi-table 9-Max BBA tournaments.
+
+### 1. Docker Compose Launch & Two-Container Anti-Cheat Architecture
+
+```bash
+# Build and launch poker-server + air-gapped agent-sandbox
+docker compose up -d --build
+```
+
+- **`poker-server` (`host_control_net` + `sandbox_net`):** Runs the authoritative FastAPI server, core engine, RNG seeds, bot checkpoints, and `X-Admin-Token` scoring endpoints (exposed locally on `127.0.0.1:18080`).
+- **`agent-sandbox` (`sandbox_net` with `internal: true`, `shm_size: "512mb"`):** Air-gapped Xvfb `1280×800` + Chromium Playwright container with **zero external internet access**, no `POKERGUAC_ADMIN_TOKEN`, no checkpoints, and no engine source code. Driven from the host over Unix domain socket `.docker-run/sandbox.sock` via `PokerGuacVisualEnv`.
+
+### 2. Option A `1280×800` Controls & Keyboard Hotkeys
+
+- **Poker Action Buttons & Hotkeys:** Fold `[F]`, Check/Call `[C]`, 33% Pot `[1]`, 75% Pot `[2]`, Pot `[3]`, All-In `[A]`.
+- **Custom Bet Sizing:** Click or press `[B]` to focus the numeric `#bet-input` box, type chips (or drag `#bet-slider`), and press `Enter` or click `Raise To`.
+- **Multi-Table Tournament Navigation:** Cycle between live/finished tables using Prev `[Q]` (`#btn-prev-table`) / Next `[R]` (`#btn-next-table`) or table tabs, and return with `Return to My Table`.
+
+### 3. Standalone `pokerguac-visual-eval` CLI Examples
+
+```bash
+# Deterministic zero-API-cost GUI baseline (Single-Table rotational & Multi-Table tournament)
+pokerguac-visual-eval --adapter scripted --format single_table --num-deals 5 --players 6 --output-json logs/visual_scripted_st.json
+pokerguac-visual-eval --adapter scripted --format tournament --num-tournaments 3 --players 18 --max-seats 9 --output-json logs/visual_scripted_tourn.json
+
+# OpenAI Skydive Computer-Use (default model: gpt-6.1-terra via /v1/responses)
+OPENAI_API_KEY=... pokerguac-visual-eval --adapter openai --model gpt-6.1-terra --format single_table --num-deals 3
+OPENAI_API_KEY=... pokerguac-visual-eval --adapter openai --model gpt-6.1-terra --format tournament --num-tournaments 2 --players 18
+
+# Anthropic Claude Computer Use (computer_20250124 1280x800 via /v1/messages)
+ANTHROPIC_API_KEY=... pokerguac-visual-eval --adapter anthropic --model claude-sonnet-4-5 --format single_table --num-deals 3
+
+# OpenRouter VLMs (pixel [0..1279]x[0..799] or normalized [0..1000]x[0..1000] coordinates)
+OPENROUTER_API_KEY=... pokerguac-visual-eval --adapter openrouter --model qwen/qwen2.5-vl-72b-instruct --coord-space pixel --format single_table --num-deals 3
+OPENROUTER_API_KEY=... pokerguac-visual-eval --adapter openrouter --model qwen/qwen2.5-vl-72b-instruct --coord-space norm1000 --format tournament --num-tournaments 2
+```
