@@ -1,0 +1,63 @@
+services:
+  poker-server:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.server
+    networks:
+      - host_control_net
+      - sandbox_net
+    ports:
+      - "127.0.0.1:${POKERGUAC_SERVER_PORT:-18080}:8000"
+    environment:
+      POKERGUAC_HOST: "0.0.0.0"
+      POKERGUAC_PORT: "8000"
+      POKERGUAC_ADMIN_TOKEN: "${POKERGUAC_ADMIN_TOKEN:-pokerguac-docker-admin-token}"
+      POKERGUAC_CHECKPOINT_DIR: "/app/checkpoints"
+      POKERGUAC_LOG_DIR: "/app/logs"
+    volumes:
+      - ./checkpoints:/app/checkpoints:ro
+      - ./logs:/app/logs
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  agent-sandbox:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.sandbox
+    shm_size: "512mb"
+    depends_on:
+      poker-server:
+        condition: service_healthy
+    networks:
+      - sandbox_net
+    volumes:
+      - ./.docker-run:/run/pokerguac
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import httpx; r = httpx.Client(transport=httpx.HTTPTransport(uds='/run/pokerguac/sandbox.sock')).get('http://sandbox/health', timeout=3.0); r.raise_for_status()",
+        ]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 5s
+
+networks:
+  host_control_net:
+    driver: bridge
+  sandbox_net:
+    driver: bridge
+    internal: true

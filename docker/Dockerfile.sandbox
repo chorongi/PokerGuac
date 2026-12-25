@@ -1,0 +1,33 @@
+FROM python:3.11-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DISPLAY=:99 \
+    CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        xvfb \
+        chromium \
+        fonts-dejavu-core \
+        libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+        playwright \
+        fastapi \
+        "uvicorn[standard]" \
+        pillow \
+        numpy \
+        httpx
+
+WORKDIR /sandbox
+
+# CRITICAL ANTI-CHEAT ISOLATION:
+# Copy ONLY the visual browser daemon and entrypoint — zero core engine, checkpoints, or admin tokens.
+COPY pokerguac/envs/visual/sandbox_daemon.py /sandbox/sandbox_daemon.py
+COPY docker/sandbox_entrypoint.sh /usr/local/bin/sandbox_entrypoint.sh
+
+RUN chmod +x /usr/local/bin/sandbox_entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/sandbox_entrypoint.sh"]

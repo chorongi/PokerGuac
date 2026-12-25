@@ -47,3 +47,6 @@ lightning_logs/
 .idea/
 .vscode/
 .DS_Store
+
+# Docker runtime Unix Domain Socket directory
+.docker-run/
