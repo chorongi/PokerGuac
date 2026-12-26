@@ -1,6 +1,12 @@
 # PokerGuac v2
 
-Modular **2–9 Player No-Limit Texas Hold'em (NLHE)** Multi-Agent Reinforcement Learning (MARL) framework, server-authoritative Web Poker App, and future-ready Multimodal Computer-Use benchmark.
+[![CI](https://github.com/chorongi/PokerGuac/actions/workflows/ci.yml/badge.svg?branch=phase-7-infra)](https://github.com/chorongi/PokerGuac/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?logo=python&logoColor=white)](./pyproject.toml)
+[![Envs: PettingZoo | Gymnasium](https://img.shields.io/badge/MARL_Envs-PettingZoo_%7C_Gymnasium-00897B.svg)](#package-architecture)
+[![Visual Benchmark: 1280x800 Docker CUA](https://img.shields.io/badge/Visual_Benchmark-1280%C3%97800_Docker_CUA-2496ED.svg?logo=docker&logoColor=white)](#phase-6-visual-computer-use-benchmark)
+
+Modular **2–9 Player No-Limit Texas Hold'em (NLHE)** Multi-Agent Reinforcement Learning (MARL) framework, server-authoritative Web Poker App, and 1280×800 Multimodal Computer-Use benchmark.
 
 - **Implementation Plan:** [`PLAN.md`](./PLAN.md)
 - **Architecture & System Design Decisions:** [`DECISIONS.md`](./DECISIONS.md)
